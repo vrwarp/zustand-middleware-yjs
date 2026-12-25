@@ -122,54 +122,6 @@ const isClassInstance = (value: object): boolean => {
 };
 
 /**
- * Whether doc JSON can enter store state as-is: every record, at any depth,
- * has Object.prototype as its prototype and no dangerous key, and no record
- * holds a `jsonElementKeys` array. Class instances are leaves.
- *
- * Runs over every inbound doc read (cold-start hydration included), so it
- * recurses only into objects: a primitive leaf cannot be unsafe, and leaves
- * outnumber containers several to one. The key check still runs on every
- * own key, whatever its value: a primitive "constructor" is unsafe too.
- */
-const isSafeDocJson = (json: unknown, jsonElementKeys: readonly string[]): boolean => {
-  if (Array.isArray(json)) {
-    for (const item of json) {
-      if (typeof item === "object" && item !== null && !isSafeDocJson(item, jsonElementKeys)) {
-        return false;
-      }
-    }
-
-    return true;
-  }
-  if (!isPlainRecord(json)) {
-    return true;
-  }
-  if (Object.getPrototypeOf(json) !== Object.prototype) {
-    return isClassInstance(json);
-  }
-
-  for (const key of Object.keys(json)) {
-    if (isDangerousKey(key)) {
-      return false;
-    }
-
-    const value = json[key];
-
-    if (typeof value === "object" && value !== null) {
-      // A listed array's elements must be copied (see sanitizeDocJson).
-      if (jsonElementKeys.includes(key) && Array.isArray(value)) {
-        return false;
-      }
-      if (!isSafeDocJson(value, jsonElementKeys)) {
-        return false;
-      }
-    }
-  }
-
-  return true;
-};
-
-/**
  * A sanitized deep copy of doc JSON: records are rebuilt from their own keys
  * minus the dangerous ones, arrays are copied, and class instances (binary)
  * stay leaves, as in sanitizeDocJson.
@@ -194,6 +146,83 @@ const copyDocJson = (json: unknown): unknown => {
   }
 
   return copy;
+};
+
+/**
+ * The recursive walk behind sanitizeDocJson, for a container that is not
+ * itself a `jsonElementKeys` array. Copy-on-write: a subtree that can enter
+ * store state as-is (every record has Object.prototype as its prototype and
+ * no dangerous key, and none holds a listed array) comes back by identity,
+ * and a record or array is rebuilt only once a child came back different.
+ * Checking and rebuilding are one pass on purpose: a separate check per level
+ * re-walks every safe sibling once per ancestor of an unsafe node, and a
+ * listed array makes all of its ancestors "unsafe" on every read.
+ *
+ * Runs over every inbound doc read (cold-start hydration included), so it
+ * recurses only into objects: a primitive leaf cannot be unsafe, and leaves
+ * outnumber containers several to one. The key check still runs on every
+ * own key, whatever its value: a primitive "constructor" is unsafe too.
+ */
+const sanitizeContainer = (json: object, jsonElementKeys: readonly string[]): object => {
+  if (Array.isArray(json)) {
+    const items = json as unknown[];
+    let copiedItems: unknown[] | undefined;
+
+    for (let index = 0; index < items.length; index = index + 1) {
+      const item = items[index];
+
+      if (typeof item === "object" && item !== null) {
+        const sanitizedItem = sanitizeContainer(item, jsonElementKeys);
+
+        if (sanitizedItem !== item) {
+          // Not a spread: map keeps the holes of a sparse local JSON value.
+          copiedItems = copiedItems ?? items.map((original) => original);
+          copiedItems[index] = sanitizedItem;
+        }
+      }
+    }
+
+    return copiedItems ?? items;
+  }
+
+  const isPrototypeReplaced = Object.getPrototypeOf(json) !== Object.prototype;
+
+  if (isPrototypeReplaced && isClassInstance(json)) {
+    return json;
+  }
+
+  const record = json as Record<string, unknown>;
+  const keys = Object.keys(record);
+  let rebuilt: Record<string, unknown> | undefined = isPrototypeReplaced ? {} : undefined;
+
+  for (let index = 0; index < keys.length; index = index + 1) {
+    const key = keys[index];
+    const isDropped = isDangerousKey(key);
+    const value = isDropped ? undefined : record[key];
+    let sanitized = value;
+    let isChanged = isDropped;
+
+    if (typeof value === "object" && value !== null) {
+      // A listed array's elements must be copied (see sanitizeDocJson).
+      sanitized = jsonElementKeys.includes(key) && Array.isArray(value)
+        ? copyDocJson(value)
+        : sanitizeContainer(value, jsonElementKeys);
+      isChanged = sanitized !== value;
+    }
+
+    if (rebuilt === undefined && isChanged) {
+      // First difference: every key before this one was kept unchanged.
+      rebuilt = {};
+      for (let kept = 0; kept < index; kept = kept + 1) {
+        rebuilt[keys[kept]] = record[keys[kept]];
+      }
+    }
+    if (rebuilt !== undefined && !isDropped) {
+      rebuilt[key] = sanitized;
+    }
+  }
+
+  return rebuilt ?? record;
 };
 
 /**
@@ -233,23 +262,8 @@ const sanitizeDocJson = (json: unknown, { jsonElementKeys = [], key }: DocJsonOp
   if (Array.isArray(json) && key !== undefined && jsonElementKeys.includes(key)) {
     return json.map((element) => copyDocJson(element));
   }
-  if (isSafeDocJson(json, jsonElementKeys)) {
-    return json;
-  }
-  if (Array.isArray(json)) {
-    return json.map((item) => sanitizeDocJson(item, { jsonElementKeys }));
-  }
 
-  const record = json as Record<string, unknown>;
-  const sanitized: Record<string, unknown> = {};
-
-  for (const childKey of Object.keys(record)) {
-    if (!isDangerousKey(childKey)) {
-      sanitized[childKey] = sanitizeDocJson(record[childKey], { jsonElementKeys, "key": childKey });
-    }
-  }
-
-  return sanitized;
+  return typeof json === "object" && json !== null ? sanitizeContainer(json, jsonElementKeys) : json;
 };
 
 /**

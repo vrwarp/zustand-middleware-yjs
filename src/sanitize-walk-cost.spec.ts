@@ -3,7 +3,7 @@
  *
  * Every inbound doc read that feeds store state (creation hydration, the
  * key-scoped and legacy inbound routes, deep-path reads) runs the sanitize
- * check (isSafeDocJson via sanitizeDocJson) over the whole JSON Yjs's
+ * check (sanitizeContainer via sanitizeDocJson) over the whole JSON Yjs's
  * toJSON() produced. The walk recursed into EVERY node — including primitive
  * leaves, which outnumber containers ~5:1 in a versicle-shaped tree — and
  * allocated an `.every` closure per array and record. On a cold start that is
