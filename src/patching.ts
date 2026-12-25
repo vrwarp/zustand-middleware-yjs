@@ -11,6 +11,7 @@ import {
   toJsonElement,
   toYArrayElements,
 } from "./mapping";
+import { type InboundJsonRules, readSharedJson } from "./shared-json";
 import { type Change, type ChangeType, changeType } from "./types";
 
 /**
@@ -294,16 +295,26 @@ const pickKeys = (
   return picked;
 };
 
+/** Options for pickMapJson. */
+interface PickMapJsonOptions {
+  /** The state record that mirrors the map. */
+  reference?: Record<string, unknown>;
+  /** Set when the result feeds store state (see readSharedJson). */
+  rules?: InboundJsonRules;
+}
+
 /**
  * `pickKeys(map.toJSON(), keys)` without serializing the map's other keys: a
  * key outside the whitelist (a deprecated one an old document still carries,
  * another client version's, another store's) can hold a large tree that the
  * caller would discard anyway. Presence-preserving like pickKeys; ContentAny
- * values pass through as-is.
+ * values pass through as-is. With a `reference` record (the state mirroring
+ * the map), values equal to its own come back as its objects (readSharedJson).
  */
 export const pickMapJson = (
   map: yjs.Map<unknown>,
-  keys: ReadonlySet<string>
+  keys: ReadonlySet<string>,
+  { reference = {}, rules }: PickMapJsonOptions = {}
 ): Record<string, unknown> => {
   const picked: Record<string, unknown> = {};
 
@@ -312,9 +323,7 @@ export const pickMapJson = (
       continue;
     }
     if (map.has(key)) {
-      const value = map.get(key);
-
-      picked[key] = value instanceof yjs.AbstractType ? value.toJSON() : value;
+      picked[key] = readSharedJson(map.get(key), getOwnValue(reference, key), { rules, key });
     }
   }
 
@@ -979,9 +988,10 @@ export const patchSharedType = (
     sharedTypeJson = precomputedJson.value;
   } else if (syncedKeys !== undefined && sharedType instanceof yjs.Map && isPlainRecord(newState)) {
     // The whitelist below keeps only these keys: serialize nothing else.
-    sharedTypeJson = pickMapJson(sharedType, syncedKeys);
+    sharedTypeJson = pickMapJson(sharedType, syncedKeys, { "reference": newState });
   } else if (typeof (sharedType as yjs.Map<unknown>).toJSON === "function") {
-    sharedTypeJson = (sharedType as yjs.Map<unknown>).toJSON();
+    // Equal subtrees come back as newState's own objects, so the diff skips them.
+    sharedTypeJson = readSharedJson(sharedType, newState);
   } else {
     // eslint-disable-next-line @typescript-eslint/no-base-to-string
     sharedTypeJson = (sharedType as yjs.Text).toString();
@@ -1855,6 +1865,13 @@ export interface InboundStateOptions {
    * keys are plain JSON in the doc and are copied on their way into state.
    */
   jsonElementKeys?: readonly string[];
+
+  /**
+   * Set when the doc JSON comes from readInboundJson, which already made it
+   * safe for store state: sanitizing it again would walk the whole state and
+   * replace the state objects it reuses with copies.
+   */
+  isSanitized?: boolean;
 }
 
 /**
@@ -1877,10 +1894,10 @@ export interface InboundStateOptions {
 export const computeInboundState = <T>(
   currentState: T,
   newState: unknown,
-  { syncedKeys, suppressTopLevelDeleteKeys, jsonElementKeys }: InboundStateOptions = {}
+  { syncedKeys, suppressTopLevelDeleteKeys, jsonElementKeys, isSanitized = false }: InboundStateOptions = {}
 ): T => {
   const patchOptions: PatchStateOptions = { suppressTopLevelDeleteKeys };
-  const docJson = sanitizeDocJson(newState, { jsonElementKeys });
+  const docJson = isSanitized ? newState : sanitizeDocJson(newState, { jsonElementKeys });
 
   if (syncedKeys === undefined) {
     return patchState(currentState, docJson as T, patchOptions);
@@ -1945,7 +1962,7 @@ export const computeInboundState = <T>(
 export const patchStore = <S>(
   store: StoreApi<S>,
   newState: unknown,
-  { syncedKeys, suppressTopLevelDeleteKeys, jsonElementKeys }: InboundStateOptions = {}
+  { syncedKeys, suppressTopLevelDeleteKeys, jsonElementKeys, isSanitized }: InboundStateOptions = {}
 ): void => {
   /*
    * Not cloned: computeInboundState never mutates its input, and returns it
@@ -1959,11 +1976,45 @@ export const patchStore = <S>(
     syncedKeys,
     suppressTopLevelDeleteKeys,
     jsonElementKeys,
+    isSanitized,
   });
 
   if (!Object.is(nextState, oldState)) {
     store.setState(nextState, true); // Replace with the patched state.
   }
+};
+
+const getInboundJsonRules = (listedKeys: readonly string[] | undefined): InboundJsonRules => {
+  const jsonElementKeys = listedKeys ?? [];
+
+  return {
+    jsonElementKeys,
+    "sanitize": (json, key) => sanitizeDocJson(json, { jsonElementKeys, key }),
+    "copy": copyDocJson,
+  };
+};
+
+/**
+ * Store-safe JSON of the data map for a full inbound patch, reusing the
+ * objects of `state` for every subtree the doc agrees with. Pass it to
+ * computeInboundState or patchStore with `isSanitized`.
+ *
+ * @param dataMap - The Y.Map to read.
+ * @param state - The current store state.
+ * @param options - The whitelist and the `jsonElementKeys` mapping option.
+ * @returns The replicated part of the doc as JSON.
+ */
+export const readInboundJson = (
+  dataMap: yjs.Map<unknown>,
+  state: unknown,
+  { syncedKeys, jsonElementKeys }: Pick<InboundStateOptions, "syncedKeys" | "jsonElementKeys"> = {}
+): Record<string, unknown> => {
+  const rules = getInboundJsonRules(jsonElementKeys);
+  const reference = isPlainRecord(state) ? state : {};
+
+  return syncedKeys === undefined
+    ? readSharedJson(dataMap, reference, { rules }) as Record<string, unknown>
+    : pickMapJson(dataMap, syncedKeys, { reference, rules });
 };
 
 /** A store-relative path to a changed node: top-level key, then descendants. */
@@ -1982,13 +2033,15 @@ const absent = Symbol("absent");
  * Store-safe JSON of a doc value: a shared type is serialized, anything else
  * is already JSON. `options.key` is the key the value is stored under, so the
  * elements of a `jsonElementKeys` array come back as copies (sanitizeDocJson).
+ * What equals `stateValue` comes back as its own objects (readSharedJson).
  */
-const readDocJson = (value: unknown, options: DocJsonOptions): unknown =>
-  { return sanitizeDocJson(value instanceof yjs.AbstractType ? value.toJSON() : value, options) };
+const readDocJson = (value: unknown, stateValue: unknown, { jsonElementKeys, key }: DocJsonOptions): unknown =>
+  { return readSharedJson(value, stateValue, { "rules": getInboundJsonRules(jsonElementKeys), key }) };
 
 const readDocJsonAtPath = (
   dataMap: yjs.Map<unknown>,
   path: InboundPath,
+  stateValue: unknown,
   jsonElementKeys: readonly string[] | undefined
 ): unknown => {
   let node: unknown = dataMap;
@@ -2013,7 +2066,7 @@ const readDocJsonAtPath = (
     }
   }
 
-  return readDocJson(node, { jsonElementKeys, "key": String(path.at(-1)) });
+  return readDocJson(node, stateValue, { jsonElementKeys, "key": String(path.at(-1)) });
 };
 
 /** The Y.Map at `path` (map keys only), or undefined when a step is missing or not a Y.Map. */
@@ -2293,7 +2346,7 @@ const applyChangedKeys = (
       continue;
     }
 
-    const docValue = readDocJson(docMap.get(key), { jsonElementKeys, key });
+    const docValue = readDocJson(docMap.get(key), stateValue, { jsonElementKeys, key });
     const patched = isInState ? reconcileStateValue(stateValue, docValue) : docValue;
 
     if (!isInState || !Object.is(patched, stateValue)) {
@@ -2431,8 +2484,8 @@ export const computeInboundStateForPaths = <T>(
   }
 
   for (const path of nodePaths) {
-    const docValue = readDocJsonAtPath(dataMap, path, jsonElementKeys);
     const stateValue = readStateAtPath(next, path);
+    const docValue = readDocJsonAtPath(dataMap, path, stateValue, jsonElementKeys);
 
     if (docValue === absent || stateValue === absent) {
       return undefined;

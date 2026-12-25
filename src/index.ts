@@ -17,6 +17,7 @@ import {
   patchSharedTypeScoped,
   patchStore,
   pickMapJson,
+  readInboundJson,
   truncateAtArrayIndex,
   UNCOUNTED_ARRAY_INDEX,
 } from "./patching";
@@ -359,10 +360,11 @@ const yjsImpl: YjsImpl = <S>(
   /**
    * The JSON of every key this store replicates in a whole-map read. With
    * syncedKeys only those keys are serialized: a foreign key's tree would be
-   * discarded by the inbound whitelist anyway.
+   * discarded by the inbound whitelist anyway. Subtrees equal to `state`'s
+   * come back as its own objects, already safe for state (`isSanitized`).
    */
-  const readReplicatedJson = (dataMap: yjs.Map<unknown>): Record<string, unknown> =>
-    { return syncedKeySet ? pickMapJson(dataMap, syncedKeySet) : dataMap.toJSON() };
+  const readReplicatedJson = (dataMap: yjs.Map<unknown>, state: unknown): Record<string, unknown> =>
+    { return readInboundJson(dataMap, state, { "syncedKeys": syncedKeySet, jsonElementKeys }) };
 
   // Permanent kill switch: once set, no further inbound or outbound sync occurs.
   let isObsolete = false;
@@ -799,11 +801,12 @@ const yjsImpl: YjsImpl = <S>(
     if (!isObsolete && creationDataMap !== undefined && creationDataMap.size > 0) {
       initialState = computeInboundState(
         initialState,
-        readReplicatedJson(creationDataMap),
+        readReplicatedJson(creationDataMap, initialState),
         {
           syncedKeys: syncedKeySet,
           suppressTopLevelDeleteKeys: declaredDefaultKeys,
           jsonElementKeys,
+          isSanitized: true,
         }
       );
       setInboundState(initialState, true);
@@ -1004,11 +1007,12 @@ const yjsImpl: YjsImpl = <S>(
 
       patchStore(
         storeForPatch,
-        dataMap === undefined ? {} : readReplicatedJson(dataMap),
+        dataMap === undefined ? {} : readReplicatedJson(dataMap, storeForPatch.getState()),
         {
           syncedKeys: syncedKeySet,
           suppressTopLevelDeleteKeys: declaredDefaultKeys,
           jsonElementKeys,
+          isSanitized: true,
         }
       );
       markHydrated(); // hydration source (b): first applied inbound batch
