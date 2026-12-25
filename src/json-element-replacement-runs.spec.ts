@@ -131,7 +131,8 @@ describe("replaced array elements are applied as runs", () => {
     doc.transact(() => { patchSharedType(map, { "list": next }, options); });
 
     expect(deleteSpy.mock.calls).toEqual([[0, 3], [4, 3]]);
-    expect(insertSpy.mock.calls.map(([index, values]) => [index, values.length])).toEqual([[0, 3], [4, 3]]);
+    // Short of the tail the new run goes in behind the old one, at the tail in its place.
+    expect(insertSpy.mock.calls.map(([index, values]) => [index, values.length])).toEqual([[3, 3], [4, 3]]);
     expect(list.get(3)).toBe(kept);
     expect(list.toJSON()).toEqual(next.map(toJsonElement));
   });

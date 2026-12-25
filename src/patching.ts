@@ -465,19 +465,52 @@ const coalesceArrayChanges = (changes: Change[], elementState: unknown, disableY
 interface ElementReplacements {
   start: number;
   values: unknown[];
+  /** Whether the array is stored under one of `jsonElementKeys`. */
+  isJsonElements: boolean;
 }
 
-/** Writes the open replacement run: one ranged delete plus one insert. */
+/**
+ * Replaces the elements from `index` on, with one ranged delete and one insert.
+ *
+ * In a jsonElementKeys array a replacement short of the tail goes in AFTER the
+ * elements it replaces, which are deleted once it is in. Deleting first
+ * places it between the live element before them and their tombstones, so
+ * rewriting one slot again and again leaves tombstones that Yjs can never
+ * merge: items kept, loaded and walked by every read for good. Behind them,
+ * successive tombstones share their neighbours and have consecutive clocks,
+ * so they collapse into one.
+ *
+ * Not at the tail: an element a peer appends concurrently has the same
+ * neighbours as one inserted behind the old last element, so client ids would
+ * decide whether the append stays last.
+ */
+const replaceRange = (
+  yarray: yjs.Array<unknown>,
+  index: number,
+  elements: unknown[],
+  isJsonElements: boolean
+): void => {
+  const end = index + elements.length;
+
+  if (isJsonElements && end < yarray.length) {
+    yarray.insert(end, elements);
+    yarray.delete(index, elements.length);
+  } else {
+    yarray.delete(index, elements.length);
+    yarray.insert(index, elements);
+  }
+};
+
+/** Writes the open replacement run (see replaceRange). */
 const flushReplacements = (yarray: yjs.Array<unknown>, run: ElementReplacements): void => {
-  const { start, values } = run;
+  const { isJsonElements, start, values } = run;
 
   if (values.length === 0) {
     return;
   }
 
   run.values = [];
-  yarray.delete(start, values.length);
-  yarray.insert(start, values);
+  replaceRange(yarray, start, values, isJsonElements);
 };
 
 /**
@@ -578,7 +611,7 @@ const applyChangesToSharedType = (
   const initialArrayLength = sharedType instanceof yjs.Array ? sharedType.length : 0;
 
   // Pending Y.Array elements to replace, open until any other change applies.
-  const replacements: ElementReplacements = { "start": 0, "values": [] };
+  const replacements: ElementReplacements = { "start": 0, "values": [], isJsonElements };
 
   for (const [type, property, value] of effectiveChanges) {
     if (type !== changeType.pending && sharedType instanceof yjs.Array) {
@@ -618,30 +651,7 @@ const applyChangesToSharedType = (
             const index = property as number;
             const { values } = value as ArrayElementRun;
 
-            const replacedLength = type === changeType.update ? values.length : 0;
-
-            /*
-             * In a jsonElementKeys array a replacement short of the tail goes in AFTER the
-             * elements it replaces, which are deleted once it is in. Deleting
-             * first places it between the live element before them and their
-             * tombstones, so rewriting one slot again and again leaves
-             * tombstones that Yjs can never merge: items kept, loaded and
-             * walked by every read for good. Behind them, successive
-             * tombstones share their neighbours and have consecutive clocks,
-             * so they collapse into one.
-             *
-             * Not at the tail: an element a peer appends concurrently has the
-             * same neighbours as one inserted behind the old last element, so
-             * client ids would decide whether the append stays last.
-             */
-            const isBehind = isJsonElements && replacedLength > 0
-              && index + replacedLength < sharedType.length;
-
-            if (!isBehind && replacedLength > 0) {
-              sharedType.delete(index, replacedLength);
-            }
-
-            sharedType.insert(isBehind ? index + replacedLength : index, values.map((element) => {
+            const elements = values.map((element) => {
               if (typeof element === "string") {
                 return options.disableYText ? element : stringToYText(element);
               }
@@ -656,10 +666,12 @@ const applyChangesToSharedType = (
               }
 
               return element;
-            }));
+            });
 
-            if (isBehind) {
-              sharedType.delete(index, replacedLength);
+            if (type === changeType.update) {
+              replaceRange(sharedType, index, elements, isJsonElements);
+            } else {
+              sharedType.insert(index, elements);
             }
           } else if (sharedType instanceof yjs.Text) {
             sharedType.insert(property as number, value as string);

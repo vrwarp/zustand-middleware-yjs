@@ -102,6 +102,17 @@ describe("jsonElementKeys element replacement tombstones", () => {
     expect(countItems(log())).toBeLessThanOrEqual(5);
   });
 
+  it("rewriting one record merges its tombstones too", () => {
+    const { log, write } = makeDoc([{ "id": 0 }, { "id": 1, "n": 0 }, { "id": 2 }]);
+
+    for (let round = 1; round <= 200; round = round + 1) {
+      write([{ "id": 0 }, { "id": 1, "n": round }, { "id": 2 }]);
+    }
+
+    expect(log().toJSON()).toEqual([{ "id": 0 }, { "id": 1, "n": 200 }, { "id": 2 }]);
+    expect(countItems(log())).toBeLessThanOrEqual(5);
+  });
+
   it("random rewrites reach the new state, and replicas converge (property)", () => {
     const element = fc.oneof(
       fc.integer({ "min": 0, "max": 5 }),
