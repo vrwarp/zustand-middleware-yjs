@@ -1344,31 +1344,60 @@ export const assertScopedDiffConvergence = (
   }
 };
 
-const applyChangesToString = (initialString: string, stringChanges: Change[]): string => {
-  let revisedString = initialString;
+const applyChangesToArray = (initialArray: unknown[], arrayChanges: Change[]): unknown[] => {
+  const revisedArray = [...initialArray];
+  // Without an insert or a delete every element keeps its index.
+  const isShifting = arrayChanges.some(([type]) => type === changeType.insert || type === changeType.delete);
 
-  // Apply per-character text changes as runs: one slice per run instead of
-  // one whole-string rebuild per character.
-  for (const [type, index, value] of coalesceTextChanges(stringChanges)) {
+  /*
+   * Changes are applied strictly in list order, in the SAME sequential
+   * post-application coordinates applyChangesToSharedType uses when applying
+   * this change list to a Y.Array (they are not original-array coordinates:
+   * assuming those patched [1, 2, 3] toward [2] into [3]).
+   *
+   * getArrayChanges emits them left to right, so one forward pass rebuilds
+   * the array: everything before a change's index is final by the time it
+   * is applied. A splice per change moved the whole tail each time, which
+   * made a remote block insert or removal of k elements O(k * n).
+   */
+  // The next element of `initialArray` that is not in the result yet.
+  let next = initialArray.length;
+
+  if (isShifting) {
+    next = Math.min(arrayChanges[0][1] as number, initialArray.length);
+    revisedArray.length = next;
+  }
+
+  for (const [type, index, value] of arrayChanges) {
+    const idx = index as number;
+
+    // Untouched elements up to this change.
+    while (revisedArray.length < idx && next < initialArray.length) {
+      revisedArray.push(initialArray[next]);
+      next = next + 1;
+    }
+
     switch (type) {
       case changeType.insert: {
-        const idx = index as number;
-        const left = revisedString.slice(0, idx);
-        const right = revisedString.slice(idx);
+        revisedArray.push(value);
+        break;
+      }
+      case changeType.update: {
+        revisedArray[idx] = value;
+        next = next + 1;
+        break;
+      }
+      case changeType.pending: {
+        const element = initialArray[isShifting ? next : idx];
 
-        revisedString = left + (value as string) + right;
+        revisedArray[idx] = applyChanges(element as unknown[] | Record<string, unknown>, value as Change[]);
+        next = next + 1;
         break;
       }
       case changeType.delete: {
-        const idx = index as number;
-        const left = revisedString.slice(0, idx);
-        const right = revisedString.slice(idx + deleteRunLength(value));
-
-        revisedString = left + right;
+        next = next + 1;
         break;
       }
-      case changeType.update:
-      case changeType.pending:
       case changeType.none:
       default: {
         break;
@@ -1376,71 +1405,71 @@ const applyChangesToString = (initialString: string, stringChanges: Change[]): s
     }
   }
 
-  return revisedString;
-};
-
-const applyChangesToArray = (initialArray: unknown[], arrayChanges: Change[]): unknown[] => {
-  const revisedArray = [...initialArray];
-
-  /*
-   * Changes are applied strictly in list order with evolving indices — the
-   * SAME interpretation applyChangesToSharedType uses when applying this
-   * change list to a Y.Array (getArrayChanges emits indices in sequential
-   * post-application coordinates, not original-array coordinates). The
-   * previous strategy here — all deletes first, in descending index order —
-   * assumed original coordinates and silently corrupted arrays whose change
-   * lists mixed lookahead deletes with trailing deletes (e.g. patching
-   * [1, 2, 3] toward [2] produced [3]), diverging the store from the doc.
-   */
-  for (const [type, index, value] of arrayChanges) {
-    const idx = index as number;
-
-    switch (type) {
-      case changeType.insert: {
-        revisedArray.splice(idx, 0, value);
-        break;
-      }
-      case changeType.update: {
-        revisedArray[idx] = value;
-        break;
-      }
-      case changeType.pending: {
-        revisedArray[idx] = applyChanges(revisedArray[idx] as string | unknown[] | Record<string, unknown>, value as Change[]);
-        break;
-      }
-      case changeType.delete: {
-        // Mirror the Y.Array applier's clamp: an out-of-range delete removes
-        // the last element (a no-op on an empty array).
-        revisedArray.splice(revisedArray.length <= idx ? revisedArray.length - 1 : idx, 1);
-        break;
-      }
-      case changeType.none:
-      default: {
-        break;
-      }
-    }
+  while (next < initialArray.length) {
+    revisedArray.push(initialArray[next]);
+    next = next + 1;
   }
 
   return revisedArray;
 };
 
+/**
+ * A copy of `record` without the `omitted` keys, built in one pass (rather
+ * than with the delete operator). An own "__proto__" key stays a data
+ * property; assigning it would set the prototype.
+ */
+const omitKeys = (record: Record<string, unknown>, omitted: ReadonlySet<string>): Record<string, unknown> => {
+  const kept: Record<string, unknown> = {};
+
+  for (const key of Object.keys(record)) {
+    if (omitted.has(key)) {
+      continue;
+    }
+    if (key === "__proto__") {
+      Object.defineProperty(kept, key, {
+        "configurable": true,
+        "enumerable": true,
+        "value": record[key],
+        "writable": true,
+      });
+    } else {
+      kept[key] = record[key];
+    }
+  }
+
+  return kept;
+};
+
+/**
+ * Whether replicated data may write or remove `key` of a state record.
+ * Functions (store actions) are never replicated, so replicated data under
+ * the same key (schema drift, a foreign writer) must not replace one.
+ */
+const isPatchableKey = (record: Record<string, unknown>, key: string): boolean =>
+  { return !isDangerousKey(key) && !(getOwnValue(record, key) instanceof Function) };
+
 const applyChangesToObject = (initialObject: Record<string, unknown>, objectChanges: Change[]): Record<string, unknown> => {
-  const revisedObject = { ...initialObject };
   /*
-   * Deleted keys are removed in one pass at the end: rebuilding the record
-   * once per delete made k deletes from an n-key record O(n * k).
+   * Deleted keys are left out of the copy, in one pass for all of them:
+   * rebuilding the record once per delete made k deletes from an n-key
+   * record O(n * k). getRecordChanges never deletes and writes one key in
+   * one list, so the deletes can go first.
    */
   let deletedKeys: Set<string> | undefined;
+
+  for (const [type, property] of objectChanges) {
+    if (type === changeType.delete && isPatchableKey(initialObject, property as string)) {
+      deletedKeys = deletedKeys ?? new Set<string>();
+      deletedKeys.add(property as string);
+    }
+  }
+
+  const revisedObject = deletedKeys === undefined ? { ...initialObject } : omitKeys(initialObject, deletedKeys);
 
   for (const [type, property, value] of objectChanges) {
     const prop = property as string;
 
-    if (prop === "__proto__" || prop === "constructor" || prop === "prototype") {
-      continue;
-    }
-    // Functions (store actions) are never replicated, so replicated data
-    // under the same key (schema drift, a foreign writer) must not replace one.
-    if (getOwnValue(revisedObject, prop) instanceof Function) {
+    if (!isPatchableKey(initialObject, prop)) {
       continue;
     }
 
@@ -1448,21 +1477,13 @@ const applyChangesToObject = (initialObject: Record<string, unknown>, objectChan
       case changeType.insert:
       case changeType.update: {
         revisedObject[prop] = value;
-        // getRecordChanges never deletes and writes one key in one list;
-        // should a later write follow a delete anyway, it must not be lost.
-        deletedKeys?.delete(prop);
         break;
       }
       case changeType.pending: {
-        revisedObject[prop] = applyChanges(revisedObject[prop] as string | unknown[] | Record<string, unknown>, value as Change[]);
-        deletedKeys?.delete(prop);
+        revisedObject[prop] = applyChanges(revisedObject[prop] as unknown[] | Record<string, unknown>, value as Change[]);
         break;
       }
-      case changeType.delete: {
-        deletedKeys = deletedKeys ?? new Set<string>();
-        deletedKeys.add(prop);
-        break;
-      }
+      case changeType.delete:
       case changeType.none:
       default: {
         break;
@@ -1470,22 +1491,17 @@ const applyChangesToObject = (initialObject: Record<string, unknown>, objectChan
     }
   }
 
-  if (deletedKeys === undefined) {
-    return revisedObject;
-  }
-
-  // Filter keys to avoid the delete operator. Object.fromEntries keeps an own
-  // "__proto__" key as a data property; assignment would set the prototype.
-  return Object.fromEntries(Object.entries(revisedObject).filter(([p]) => !deletedKeys.has(p)));
+  return revisedObject;
 };
 
+/**
+ * Applies a change list computed with `nestedStrings: "update"`: strings are
+ * replaced whole there, so only arrays and records are ever patched.
+ */
 const applyChanges = (
-  state: string | unknown[] | Record<string, unknown>,
+  state: unknown[] | Record<string, unknown>,
   changes: Change[]
 ): unknown => {
-  if (typeof state === "string") {
-    return applyChangesToString(state, changes);
-  }
   if (Array.isArray(state)) {
     return applyChangesToArray(state, changes);
   }
@@ -1547,7 +1563,7 @@ export const patchState = <T>(
     return oldState;
   }
 
-  return applyChanges(oldState as string | unknown[] | Record<string, unknown>, changes) as T;
+  return applyChanges(oldState as unknown[] | Record<string, unknown>, changes) as T;
 };
 
 /**
@@ -1833,7 +1849,8 @@ const setStateAtPath = (
 
 /** A node of the trie of kept paths that minimizeInboundPaths walks. */
 interface PathTrieNode {
-  children: Map<string, PathTrieNode>;
+  /** Allocated with the first child: most nodes are leaves (changed keys). */
+  children?: Map<string, PathTrieNode>;
   isKept: boolean;
 }
 
@@ -1855,7 +1872,7 @@ export const minimizeInboundPaths = (paths: readonly InboundPath[]): InboundPath
 
   sorted.sort((left, right) => left.length - right.length);
 
-  const root: PathTrieNode = { "children": new Map(), "isKept": false };
+  const root: PathTrieNode = { "isKept": false };
   const kept: InboundPath[] = [];
 
   for (const path of sorted) {
@@ -1867,10 +1884,11 @@ export const minimizeInboundPaths = (paths: readonly InboundPath[]): InboundPath
       }
 
       const segment = String(step);
-      let child = node.children.get(segment);
+      let child = node.children?.get(segment);
 
       if (child === undefined) {
-        child = { "children": new Map(), "isKept": false };
+        child = { "isKept": false };
+        node.children = node.children ?? new Map();
         node.children.set(segment, child);
       }
       node = child;
@@ -2027,17 +2045,23 @@ const applyChangedKeys = (
     return next;
   }
 
-  // Built by filtering rather than the delete operator. Object.fromEntries
-  // keeps an own "__proto__" key as a data property, as applyChangesToObject
-  // does; plain assignment would set the prototype.
-  const filtered: Record<string, unknown> = Object.fromEntries(
-    Object.entries(next).filter(([key]) => !removedKeys.has(key))
-  );
+  const filtered = omitKeys(next, removedKeys);
 
   owned.add(filtered);
 
   return filtered;
 };
+
+/** The changed keys of one parent map. */
+interface ChangedKeyGroup {
+  parentPath: InboundPath;
+  keys: string[];
+}
+
+/** Whether `path` names a key directly under `parentPath`. */
+const isKeyUnder = (parentPath: InboundPath, path: InboundPath): boolean =>
+  { return path.length === parentPath.length + 1 &&
+    parentPath.every((step, index) => step === path[index]) };
 
 /**
  * Path-scoped inbound patch: reconciles ONLY the branches named by `paths`
@@ -2093,7 +2117,10 @@ export const computeInboundStateForPaths = <T>(
   { syncedKeys, keyPaths = [], jsonElementKeys }: InboundPathOptions = {}
 ): T | undefined => {
   const keyPathSet = new Set(keyPaths);
-  const changedKeysByParent = new Map<string, { parentPath: InboundPath; keys: string[] }>();
+  const changedKeysByParent = new Map<string, ChangedKeyGroup>();
+  // An event lists all its keys in a row, so siblings mostly follow each
+  // other: those skip building the parent's id (and path) again.
+  let lastGroup: ChangedKeyGroup | undefined;
   const nodePaths: InboundPath[] = [];
 
   // Key paths first: of two equal paths the key path is kept, because it
@@ -2107,12 +2134,14 @@ export const computeInboundStateForPaths = <T>(
       continue;
     }
     if (keyPathSet.has(path)) {
-      const parentPath = path.slice(0, -1);
-      const parentId = JSON.stringify(parentPath);
-      const group = changedKeysByParent.get(parentId) ?? { parentPath, "keys": [] };
+      if (lastGroup === undefined || !isKeyUnder(lastGroup.parentPath, path)) {
+        const parentPath = path.slice(0, -1);
+        const parentId = JSON.stringify(parentPath);
 
-      group.keys.push(String(path.at(-1)));
-      changedKeysByParent.set(parentId, group);
+        lastGroup = changedKeysByParent.get(parentId) ?? { parentPath, "keys": [] };
+        changedKeysByParent.set(parentId, lastGroup);
+      }
+      lastGroup.keys.push(String(path.at(-1)));
     } else {
       nodePaths.push(path);
     }

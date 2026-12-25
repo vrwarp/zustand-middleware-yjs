@@ -354,16 +354,25 @@ const getChangesText = (a: string, b: string, isRuns: boolean): Change[] => {
   return changes;
 };
 
+/** Equality of two values held by a pair of records or arrays being compared. */
+const isEqualValueForDiff = (left: unknown, right: unknown): boolean =>
+  { return isSameValueZero(left, right) ||
+    (isDiffable(left) && isDiffable(right) && isSameType(left, right) && isDeepEqualForDiff(left, right)) };
+
 /**
- * Element-wise isDeepEqualForDiff for two arrays. An element of `b` a Y.Array
- * cannot store (undefined, a function) never matches, not even itself: it is
- * compared in its stored form instead (see isDeepEqualForDiff). An undefined
- * element of `a`, a hole included, compares as null (see isSameElement).
+ * Array half of isDeepEqualForDiff: `a` against the stored form of `b`
+ * (toYArrayElements), computed on the fly instead of converting `b`. A
+ * function element of `b` is dropped, and an undefined one, a hole included,
+ * is null. An undefined element of `a` compares as null too (see
+ * isSameElement).
  */
-const isEveryElementEqualForDiff = (a: unknown[], b: unknown[]): boolean => {
-  if (a.length !== b.length) {
+const isArrayEqualForDiff = (a: unknown[], b: unknown[]): boolean => {
+  // The stored form is never longer than `b`.
+  if (a.length > b.length) {
     return false;
   }
+
+  let aIndex = 0;
 
   /*
    * An indexed loop, as getArrayChanges walks `a`: every() skips the holes
@@ -372,20 +381,42 @@ const isEveryElementEqualForDiff = (a: unknown[], b: unknown[]): boolean => {
    * was dropped. entries() would allocate a tuple per element.
    */
   // eslint-disable-next-line unicorn/no-for-loop -- holes must be visited (see above)
-  for (let index = 0; index < a.length; index = index + 1) {
-    const left = a[index];
+  for (let index = 0; index < b.length; index = index + 1) {
     const right = b[index];
-    const isEqual = isSameElement(left, right)
-      ? right !== undefined && typeof right !== "function"
-      : isDiffable(left) && isDiffable(right) && isSameType(left, right) &&
-        isDeepEqualForDiff(left, right);
 
-    if (!isEqual) {
+    if (typeof right === "function") {
+      continue;
+    }
+    if (aIndex >= a.length || !isEqualValueForDiff(a[aIndex] ?? null, right ?? null)) {
       return false;
     }
+    aIndex = aIndex + 1;
   }
 
-  return true;
+  return aIndex === a.length;
+};
+
+/**
+ * Record half of isDeepEqualForDiff. Values are compared before the key sets
+ * are fully matched, so an unequal pair (most of what the array lookahead
+ * compares) stops at its first difference. Membership of a's keys needs a
+ * pass of its own only when the counts differ: with equally many, all of b's
+ * keys being in `a` means there are no others.
+ */
+const isRecordEqualForDiff = (a: Record<string, unknown>, b: Record<string, unknown>): boolean => {
+  const aKeys = Object.keys(a);
+  const bKeys = Object.keys(b);
+
+  if (
+    aKeys.length !== bKeys.length &&
+    !aKeys.every((property) => Object.hasOwn(b, property) || a[property] instanceof Function)
+  ) {
+    return false;
+  }
+
+  return bKeys.every((property) => {
+    return Object.hasOwn(a, property) && isEqualValueForDiff(a[property], b[property]);
+  });
 };
 
 /**
@@ -398,65 +429,20 @@ const isEveryElementEqualForDiff = (a: unknown[], b: unknown[]): boolean => {
  * an undefined array element of `a` as null (isSameElement), and
  * non-diffable values compare by isSameValueZero (so an unchanged NaN is
  * equal, and 0 equals -0).
+ *
+ * Hot path: this runs for every element of every diffed array and every key
+ * of every diffed record. Primitives (most fields) are settled before any
+ * type classification, and nothing is allocated but the two key arrays.
  */
 export const isDeepEqualForDiff = (a: unknown, b: unknown): boolean => {
   if (isSameValueZero(a, b)) {
     return true;
   }
-
-  if (typeof a === "string" || typeof b === "string") {
-    return false;
-  }
-
-  /*
-   * Hot path: this runs for every element of every diffed array and every key
-   * of every diffed record, so the per-field cost matters. isSameValueZero is
-   * checked before any type classification (most fields are primitives), and
-   * Object.keys/every are used instead of Object.entries/for-of to avoid
-   * per-field tuple and iterator allocations.
-   */
   if (Array.isArray(a) && Array.isArray(b)) {
-    if (isEveryElementEqualForDiff(a, b)) {
-      return true;
-    }
-
-    /*
-     * A `b` holding elements a Y.Array cannot store (undefined, holes,
-     * functions) always lands here: retry against its stored form, as
-     * getChanges diffs it. A JSON-clean `b` (the common case) already is its
-     * stored form, so equal arrays never pay for the conversion.
-     */
-    const elements = toYArrayElements(b);
-
-    return elements !== b && isEveryElementEqualForDiff(a, elements);
+    return isArrayEqualForDiff(a, b);
   }
 
-  if (isRecord(a) && isRecord(b)) {
-    const isEveryAKeyAccounted = Object.keys(a).every((property) =>
-      Object.hasOwn(b, property) || a[property] instanceof Function);
-
-    if (!isEveryAKeyAccounted) {
-      return false;
-    }
-
-    return Object.keys(b).every((property) => {
-      if (!Object.hasOwn(a, property)) {
-        return false;
-      }
-
-      const other = a[property];
-      const value = b[property];
-
-      if (isSameValueZero(other, value)) {
-        return true;
-      }
-
-      return isDiffable(other) && isDiffable(value) && isSameType(other, value) &&
-        isDeepEqualForDiff(other, value);
-    });
-  }
-
-  return false;
+  return isRecord(a) && isRecord(b) && isRecordEqualForDiff(a, b);
 };
 
 /**
