@@ -309,6 +309,7 @@ handle.hasHydrated();             // boolean
 handle.markHydrated();            // mark hydrated when the doc is synced but empty
 handle.flush();                   // drain the pending outbound batch synchronously
 handle.isObsolete();              // true once the schema-version poison pill fired
+handle.destroy();                 // write a pending set(), then stop syncing for good
 ```
 
 `whenHydrated()` resolves strictly after the hydrating `setState`, so an
@@ -318,6 +319,12 @@ notifies no subscriber, but still resolves it. `markHydrated()` exists for the
 case the middleware cannot detect on its own — the document is synced but this
 store's map is legitimately empty; it is idempotent and safe to call after real
 hydration.
+
+Call `destroy()` when a store is discarded before its doc, for example in the
+cleanup of the React effect that created it. The doc holds a listener for every
+store bound to it, so without it the store and its state stay in memory for as
+long as the doc does. A destroyed store still works locally, but no longer syncs;
+create a new one to sync again.
 
 ## Caveats
 

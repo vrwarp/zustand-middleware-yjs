@@ -21,6 +21,7 @@
     "node_modules",
     "dist",
     "examples",
+    "bench",
     "**/*.config.ts",
     "**/*.test.ts",
     "**/*.spec.ts",

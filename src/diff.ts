@@ -56,27 +56,93 @@ const hasCommonSubsequence = (a: string, b: string): boolean => {
 };
 
 /**
- * An adaptation of Wu et al. O(NP) text diff over code points. Emitted
- * indices are UTF-16 offsets (what Y.Text and String#slice index by), so a
- * surrogate pair is inserted whole and deleted as two single-unit deletes at
- * one index — never split, which Y.Text would turn into two U+FFFD.
+ * How many diagonal steps one run of the O(NP) core may take. The cost is
+ * quadratic in the edit distance, so a whole-text rewrite is unbounded
+ * without it: a 4k-char one took ~0.5 s and ~600 MB of heap, only to
+ * describe the new text as thousands of one-character edits, each a Yjs
+ * item the doc keeps forever. Edits up to ~1,000 scattered characters stay
+ * under it (about 10 ms and 12 MB at the limit).
+ */
+const MAX_TEXT_DIFF_STEPS = 1_000_000;
+
+/**
+ * Every pass of the differ also visits one diagonal per character the lengths
+ * differ by, however small the edits are. This many passes over those do not
+ * count against the budget: otherwise a few edited characters next to a large
+ * paste would exhaust it, and the untouched text between them be rewritten.
+ */
+const FREE_LENGTH_PASSES = 16;
+
+/**
+ * Appends an insert to a text change list. In runs mode it extends the last
+ * change when it continues that insert, as coalesceTextChanges would.
+ */
+const pushTextInsert = (changes: Change[], index: number, text: string, isRuns: boolean): void => {
+  const last = isRuns ? changes.at(-1) : undefined;
+
+  if (last?.[0] === changeType.insert && (last[1] as number) + (last[2] as string).length === index) {
+    last[2] = (last[2] as string) + text;
+  } else {
+    changes.push([changeType.insert, index, text]);
+  }
+};
+
+/**
+ * Appends `count` deletes at one index to a text change list: one change that
+ * carries the count in runs mode, else one change per UTF-16 unit.
+ */
+const pushTextDelete = (changes: Change[], index: number, count: number, isRuns: boolean): void => {
+  if (!isRuns) {
+    for (let unit = 0; unit < count; unit = unit + 1) {
+      changes.push([changeType.delete, index, undefined]);
+    }
+
+    return;
+  }
+
+  const last = changes.at(-1);
+
+  if (last?.[0] === changeType.delete && last[1] === index) {
+    last[2] = (last[2] as number) + count;
+  } else {
+    changes.push([changeType.delete, index, count]);
+  }
+};
+
+/**
+ * An adaptation of Wu et al. O(NP) text diff over code points, or over any
+ * coarser tokens. Emitted indices are UTF-16 offsets (what Y.Text and
+ * String#slice index by), so a surrogate pair is inserted whole and deleted
+ * as two single-unit deletes at one index — never split, which Y.Text would
+ * turn into two U+FFFD.
+ *
+ * Returns undefined when it would take more than MAX_TEXT_DIFF_STEPS (plus
+ * the FREE_LENGTH_PASSES).
  */
 const diffTextInternal = (
   a: string[],
   b: string[],
-  isReversed: boolean
-): Change[] => {
+  isReversed: boolean,
+  isRuns: boolean
+): Change[] | undefined => {
   const m = a.length;
   const n = b.length;
-  const offset = m;
+  // One slot of padding on each side: the outermost diagonals read a
+  // neighbour that no step has reached.
+  const offset = m + 1;
   const delta = n - m;
-  const size = m + n + 1;
+  const size = m + n + 3;
+  const maxPoints = MAX_TEXT_DIFF_STEPS + FREE_LENGTH_PASSES * delta;
 
-  const frontierPoints = Array.from({ length: size }, () => -1);
-  const path = Array.from({ length: size }, () => -1);
+  const frontierPoints = new Int32Array(size).fill(-1);
+  const path = new Int32Array(size).fill(-1);
 
-  interface InlineInterface { x: number; y: number; k: number }
-  const pathPositions: InlineInterface[] = [];
+  /*
+   * One [x, y, previous point] triple per step, flat in a typed array: an
+   * object per step was the bulk of the differ's memory (~5x this).
+   */
+  let points = new Int32Array(3 * 256);
+  let pointCount = 0;
 
   const snake = (snakeK: number, snakeP: number, snakeQ: number): number => {
     let innerY = Math.max(snakeP, snakeQ);
@@ -87,14 +153,20 @@ const diffTextInternal = (
       innerY = innerY + 1;
     }
 
-    const pathIdx = pathPositions.length;
+    const base = pointCount * 3;
 
-    path[snakeK + offset] = pathIdx;
-    pathPositions[pathIdx] = {
-      k: snakeP > snakeQ ? path[snakeK + offset - 1] : path[snakeK + offset + 1],
-      x: innerX,
-      y: innerY,
-    };
+    if (base === points.length) {
+      const grown = new Int32Array(points.length * 2);
+
+      grown.set(points);
+      points = grown;
+    }
+
+    points[base] = innerX;
+    points[base + 1] = innerY;
+    points[base + 2] = snakeP > snakeQ ? path[snakeK + offset - 1] : path[snakeK + offset + 1];
+    path[snakeK + offset] = pointCount;
+    pointCount = pointCount + 1;
 
     return innerY;
   };
@@ -102,6 +174,10 @@ const diffTextInternal = (
   let loopP = -1;
 
   do {
+    if (pointCount > maxPoints) {
+      return undefined;
+    }
+
     loopP = loopP + 1;
     for (let k = -loopP; k < delta; k = k + 1) {
       frontierPoints[k + offset] = snake(
@@ -124,16 +200,11 @@ const diffTextInternal = (
     );
   } while (frontierPoints[delta + offset] !== n);
 
-  let traceK = path[delta + offset];
+  // The points on the edit path, last one first.
+  const editPath: number[] = [];
 
-  interface EditPoint { x: number; y: number }
-  const editPath: EditPoint[] = [];
-
-  while (traceK !== -1) {
-    const pos = pathPositions[traceK] as { x: number; y: number; k: number };
-
-    editPath.push({ x: pos.x, y: pos.y });
-    traceK = pos.k;
+  for (let point = path[delta + offset]; point !== -1; point = points[point * 3 + 2]) {
+    editPath.push(point);
   }
 
   const changeList: Change[] = [];
@@ -142,28 +213,27 @@ const diffTextInternal = (
   let curIndex = 0;
 
   const insertChar = (char: string): void => {
-    changeList.push([changeType.insert, curIndex, char]);
+    pushTextInsert(changeList, curIndex, char, isRuns);
     curIndex = curIndex + char.length;
   };
 
   const deleteChar = (char: string): void => {
-    for (let unit = 0; unit < char.length; unit = unit + 1) {
-      changeList.push([changeType.delete, curIndex, undefined]);
-    }
+    pushTextDelete(changeList, curIndex, char.length, isRuns);
   };
 
   for (let i = editPath.length - 1; i >= 0; i = i - 1) {
-    const point = editPath[i] as { x: number; y: number };
+    const pointX = points[editPath[i] * 3];
+    const pointY = points[editPath[i] * 3 + 1];
 
-    while (curX <= point.x || curY <= point.y) {
-      if (point.y - point.x > curY - curX) {
+    while (curX <= pointX || curY <= pointY) {
+      if (pointY - pointX > curY - curX) {
         if (isReversed) {
           deleteChar(b[curY - 1]);
         } else {
           insertChar(b[curY - 1]);
         }
         curY = curY + 1;
-      } else if (point.y - point.x < curY - curX) {
+      } else if (pointY - pointX < curY - curX) {
         if (isReversed) {
           insertChar(a[curX - 1]);
         } else {
@@ -184,30 +254,61 @@ const diffTextInternal = (
   return changeList;
 };
 
-const getChangesTextInner = (a: string, b: string): Change[] => {
-  if (!hasCommonSubsequence(a, b)) {
-    const deletes = Array.from({ length: a.length }, (): Change => [changeType.delete, 0, undefined]);
-    const inserts: Change[] = [];
-    let index = 0;
+/** The change list that deletes all of `a`, then inserts all of `b`. */
+const replaceText = (a: string, b: string, isRuns: boolean): Change[] => {
+  const changes: Change[] = [];
 
-    for (const char of b) {
-      inserts.push([changeType.insert, index, char]);
-      index = index + char.length;
-    }
+  if (a !== "") {
+    pushTextDelete(changes, 0, a.length, isRuns);
+  }
+  if (b === "") {
+    return changes;
+  }
+  if (isRuns) {
+    changes.push([changeType.insert, 0, b]);
 
-    return [...deletes, ...inserts];
+    return changes;
   }
 
-  const aChars = toCodePoints(a);
-  const bChars = toCodePoints(b);
-  const isReverse = aChars.length >= bChars.length;
+  let index = 0;
 
-  return isReverse
-    ? diffTextInternal(bChars, aChars, isReverse)
-    : diffTextInternal(aChars, bChars, isReverse);
+  for (const char of b) {
+    changes.push([changeType.insert, index, char]);
+    index = index + char.length;
+  }
+
+  return changes;
 };
 
-const getChangesText = (a: string, b: string): Change[] => {
+/** Diffs two texts split into the given tokens (see diffTextInternal). */
+const diffTokens = (aTokens: string[], bTokens: string[], isRuns: boolean): Change[] | undefined => {
+  const isReverse = aTokens.length >= bTokens.length;
+
+  return isReverse
+    ? diffTextInternal(bTokens, aTokens, isReverse, isRuns)
+    : diffTextInternal(aTokens, bTokens, isReverse, isRuns);
+};
+
+/** Words with the whitespace after them: concatenated, they are the text. */
+const toWords = (text: string): string[] => text.match(/\S+\s*|\s+/gu) ?? [];
+
+const getChangesTextInner = (a: string, b: string, isRuns: boolean): Change[] => {
+  // A pure insertion or deletion needs neither the alphabet nor the core.
+  if (a === "" || b === "" || !hasCommonSubsequence(a, b)) {
+    return replaceText(a, b, isRuns);
+  }
+
+  /*
+   * An edit too large to describe per character is described per word, which
+   * still leaves untouched passages (and a peer's concurrent edits in them)
+   * alone, and a rewrite too large even for that replaces the window.
+   */
+  return diffTokens(toCodePoints(a), toCodePoints(b), isRuns) ??
+    diffTokens(toWords(a), toWords(b), isRuns) ??
+    replaceText(a, b, isRuns);
+};
+
+const getChangesText = (a: string, b: string, isRuns: boolean): Change[] => {
   if (a === b) {
     return [];
   }
@@ -222,7 +323,7 @@ const getChangesText = (a: string, b: string): Change[] => {
   const maxPrefix = Math.min(a.length, b.length);
   let prefix = 0;
 
-  while (prefix < maxPrefix && a[prefix] === b[prefix]) {
+  while (prefix < maxPrefix && a.charCodeAt(prefix) === b.charCodeAt(prefix)) {
     prefix = prefix + 1;
   }
 
@@ -237,7 +338,7 @@ const getChangesText = (a: string, b: string): Change[] => {
 
   while (
     suffix < maxSuffix &&
-    a[a.length - 1 - suffix] === b[b.length - 1 - suffix]
+    a.charCodeAt(a.length - 1 - suffix) === b.charCodeAt(b.length - 1 - suffix)
   ) {
     suffix = suffix + 1;
   }
@@ -248,7 +349,8 @@ const getChangesText = (a: string, b: string): Change[] => {
 
   const changes = getChangesTextInner(
     a.slice(prefix, a.length - suffix),
-    b.slice(prefix, b.length - suffix)
+    b.slice(prefix, b.length - suffix),
+    isRuns
   );
 
   if (prefix === 0) {
@@ -262,16 +364,25 @@ const getChangesText = (a: string, b: string): Change[] => {
   return changes;
 };
 
+/** Equality of two values held by a pair of records or arrays being compared. */
+const isEqualValueForDiff = (left: unknown, right: unknown): boolean =>
+  { return isSameValueZero(left, right) ||
+    (isDiffable(left) && isDiffable(right) && isSameType(left, right) && isDeepEqualForDiff(left, right)) };
+
 /**
- * Element-wise isDeepEqualForDiff for two arrays. An element of `b` a Y.Array
- * cannot store (undefined, a function) never matches, not even itself: it is
- * compared in its stored form instead (see isDeepEqualForDiff). An undefined
- * element of `a`, a hole included, compares as null (see isSameElement).
+ * Array half of isDeepEqualForDiff: `a` against the stored form of `b`
+ * (toYArrayElements), computed on the fly instead of converting `b`. A
+ * function element of `b` is dropped, and an undefined one, a hole included,
+ * is null. An undefined element of `a` compares as null too (see
+ * isSameElement).
  */
-const isEveryElementEqualForDiff = (a: unknown[], b: unknown[]): boolean => {
-  if (a.length !== b.length) {
+const isArrayEqualForDiff = (a: unknown[], b: unknown[]): boolean => {
+  // The stored form is never longer than `b`.
+  if (a.length > b.length) {
     return false;
   }
+
+  let aIndex = 0;
 
   /*
    * An indexed loop, as getArrayChanges walks `a`: every() skips the holes
@@ -280,20 +391,42 @@ const isEveryElementEqualForDiff = (a: unknown[], b: unknown[]): boolean => {
    * was dropped. entries() would allocate a tuple per element.
    */
   // eslint-disable-next-line unicorn/no-for-loop -- holes must be visited (see above)
-  for (let index = 0; index < a.length; index = index + 1) {
-    const left = a[index];
+  for (let index = 0; index < b.length; index = index + 1) {
     const right = b[index];
-    const isEqual = isSameElement(left, right)
-      ? right !== undefined && typeof right !== "function"
-      : isDiffable(left) && isDiffable(right) && isSameType(left, right) &&
-        isDeepEqualForDiff(left, right);
 
-    if (!isEqual) {
+    if (typeof right === "function") {
+      continue;
+    }
+    if (aIndex >= a.length || !isEqualValueForDiff(a[aIndex] ?? null, right ?? null)) {
       return false;
     }
+    aIndex = aIndex + 1;
   }
 
-  return true;
+  return aIndex === a.length;
+};
+
+/**
+ * Record half of isDeepEqualForDiff. Values are compared before the key sets
+ * are fully matched, so an unequal pair (most of what the array lookahead
+ * compares) stops at its first difference. Membership of a's keys needs a
+ * pass of its own only when the counts differ: with equally many, all of b's
+ * keys being in `a` means there are no others.
+ */
+const isRecordEqualForDiff = (a: Record<string, unknown>, b: Record<string, unknown>): boolean => {
+  const aKeys = Object.keys(a);
+  const bKeys = Object.keys(b);
+
+  if (
+    aKeys.length !== bKeys.length &&
+    !aKeys.every((property) => Object.hasOwn(b, property) || a[property] instanceof Function)
+  ) {
+    return false;
+  }
+
+  return bKeys.every((property) => {
+    return Object.hasOwn(a, property) && isEqualValueForDiff(a[property], b[property]);
+  });
 };
 
 /**
@@ -306,65 +439,20 @@ const isEveryElementEqualForDiff = (a: unknown[], b: unknown[]): boolean => {
  * an undefined array element of `a` as null (isSameElement), and
  * non-diffable values compare by isSameValueZero (so an unchanged NaN is
  * equal, and 0 equals -0).
+ *
+ * Hot path: this runs for every element of every diffed array and every key
+ * of every diffed record. Primitives (most fields) are settled before any
+ * type classification, and nothing is allocated but the two key arrays.
  */
 export const isDeepEqualForDiff = (a: unknown, b: unknown): boolean => {
   if (isSameValueZero(a, b)) {
     return true;
   }
-
-  if (typeof a === "string" || typeof b === "string") {
-    return false;
-  }
-
-  /*
-   * Hot path: this runs for every element of every diffed array and every key
-   * of every diffed record, so the per-field cost matters. isSameValueZero is
-   * checked before any type classification (most fields are primitives), and
-   * Object.keys/every are used instead of Object.entries/for-of to avoid
-   * per-field tuple and iterator allocations.
-   */
   if (Array.isArray(a) && Array.isArray(b)) {
-    if (isEveryElementEqualForDiff(a, b)) {
-      return true;
-    }
-
-    /*
-     * A `b` holding elements a Y.Array cannot store (undefined, holes,
-     * functions) always lands here: retry against its stored form, as
-     * getChanges diffs it. A JSON-clean `b` (the common case) already is its
-     * stored form, so equal arrays never pay for the conversion.
-     */
-    const elements = toYArrayElements(b);
-
-    return elements !== b && isEveryElementEqualForDiff(a, elements);
+    return isArrayEqualForDiff(a, b);
   }
 
-  if (isRecord(a) && isRecord(b)) {
-    const isEveryAKeyAccounted = Object.keys(a).every((property) =>
-      Object.hasOwn(b, property) || a[property] instanceof Function);
-
-    if (!isEveryAKeyAccounted) {
-      return false;
-    }
-
-    return Object.keys(b).every((property) => {
-      if (!Object.hasOwn(a, property)) {
-        return false;
-      }
-
-      const other = a[property];
-      const value = b[property];
-
-      if (isSameValueZero(other, value)) {
-        return true;
-      }
-
-      return isDiffable(other) && isDiffable(value) && isSameType(other, value) &&
-        isDeepEqualForDiff(other, value);
-    });
-  }
-
-  return false;
+  return isRecord(a) && isRecord(b) && isRecordEqualForDiff(a, b);
 };
 
 /**
@@ -496,6 +584,87 @@ const LOOKAHEAD_WINDOW = 10;
 /** The identity scan's budget floor, and its allowance per element of both arrays. */
 const MIN_IDENTITY_SCAN_BUDGET = 1_000;
 const IDENTITY_SCAN_BUDGET_PER_ELEMENT = 4;
+/** Elements a block shift found by deep equality must line up. */
+const MIN_BLOCK_SHIFT_RUN = 3;
+/** Deep-equality scans past the lookahead window that one array diff may make. */
+const MAX_DISTANT_SCANS = 2;
+
+/**
+ * Length of the common suffix of a[aStart...] and b[bStart...], by the same
+ * equality as the array lookahead.
+ */
+const getMatchingSuffixLength = (
+  a: unknown[],
+  b: unknown[],
+  aStart: number,
+  bStart: number
+): number => {
+  const limit = Math.min(a.length - aStart, b.length - bStart);
+  let length = 0;
+
+  while (
+    length < limit &&
+    getMatchingRunLength(a, b, a.length - 1 - length, b.length - 1 - length, 1) === 1
+  ) {
+    length = length + 1;
+  }
+
+  return length;
+};
+
+/**
+ * Whether resuming at a[aStart] ~ b[bStart] lines up a run rather than one
+ * stray equal element, as a shuffled or rebuilt array would offer.
+ */
+const isBlockShift = (a: unknown[], b: unknown[], aStart: number, bStart: number): boolean => {
+  const required = Math.min(MIN_BLOCK_SHIFT_RUN, a.length - aStart, b.length - bStart);
+
+  return getMatchingRunLength(a, b, aStart, bStart, required) === required;
+};
+
+/** Whether one of the next elements is equal at its own position: an in-place edit. */
+const isResumedInPlace = (a: unknown[], b: unknown[], index: number, bIndex: number): boolean => {
+  for (let step = 1; step <= LOOKAHEAD_WINDOW; step = step + 1) {
+    if (getMatchingRunLength(a, b, index + step, bIndex + step, 1) === 1) {
+      return true;
+    }
+  }
+
+  return false;
+};
+
+/**
+ * Finds the nearest block shift past the lookahead window by deep equality:
+ * how many elements of `a` to delete (positive) or of `b` to insert
+ * (negative), or 0 when none is found within `maxDistance`. The run must be
+ * complete: one stray match near an end would replace all but one element.
+ */
+const findDistantShift = (
+  a: unknown[],
+  b: unknown[],
+  index: number,
+  bIndex: number,
+  maxDistance: number
+): number => {
+  for (let distance = LOOKAHEAD_WINDOW + 1; distance <= maxDistance; distance = distance + 1) {
+    if (
+      index + distance < a.length &&
+      getMatchingRunLength(a, b, index + distance, bIndex, MIN_BLOCK_SHIFT_RUN) === MIN_BLOCK_SHIFT_RUN &&
+      isShiftPreferredOverReplace(a, b, index, bIndex, index + distance, bIndex, LOOKAHEAD_WINDOW)
+    ) {
+      return distance;
+    }
+    if (
+      bIndex + distance < b.length &&
+      getMatchingRunLength(a, b, index, bIndex + distance, MIN_BLOCK_SHIFT_RUN) === MIN_BLOCK_SHIFT_RUN &&
+      isShiftPreferredOverReplace(a, b, index, bIndex, index, bIndex + distance, LOOKAHEAD_WINDOW)
+    ) {
+      return -distance;
+    }
+  }
+
+  return 0;
+};
 
 const getArrayChanges = (
   a: unknown[],
@@ -534,9 +703,38 @@ const getArrayChanges = (
     IDENTITY_SCAN_BUDGET_PER_ELEMENT * (a.length + b.length)
   );
 
+  /*
+   * Without shared identities (`a` is a fresh toJSON() snapshot and there is
+   * no hint: every default-mode flush, nested array and inbound patch) a
+   * block splice is found from the other end: once everything left on the
+   * shorter side is common suffix, the length difference IS the splice. No
+   * smaller change list exists, so it is taken before the lookahead can
+   * settle for a duplicate. Measured once, at the first mismatch where the
+   * remaining lengths differ (-1: not yet): one comparison when the last
+   * elements differ, and what it does walk the main loop then skips.
+   */
+  let suffixLength = -1;
+
+  /*
+   * A splice at one end combined with a change at the other (a log trimmed in
+   * bursts while it is appended to) has neither a common suffix nor the
+   * length difference as its distance. Without identities only a
+   * deep-equality scan finds it, so the diff can afford this many: a rebuilt
+   * array would otherwise scan the rest at every element.
+   */
+  let distantScansLeft = MAX_DISTANT_SCANS;
+
   for (let index = 0; index < a.length; index = index + 1) {
     const value = a[index];
     const bIndex = index + bOffset;
+    // Positive: `a` has that many elements too many. Negative: too few.
+    const surplus = (a.length - index) - (b.length - bIndex);
+
+    if (surplus === 0 && a.length - index <= suffixLength) {
+      // Aligned, and the rest was compared already.
+      finalIndices = b.length;
+      break;
+    }
 
     if (bIndex >= b.length) {
       /*
@@ -559,6 +757,8 @@ const getArrayChanges = (
     // Set when the nearest shift loses to an in-place replacement (see
     // isShiftPreferredOverReplace); the replacement below then runs directly.
     let isReplacePreferred = false;
+    // Set when only the common suffix is left on the shorter side.
+    let isSplice = false;
 
     for (let k = 0; k <= LOOKAHEAD_WINDOW; k = k + 1) {
       if (bIndex + k < b.length) {
@@ -587,6 +787,16 @@ const getArrayChanges = (
             finalIndices = finalIndices + 1;
           }
           isMatchFound = true;
+          break;
+        }
+      }
+
+      if (k === 0 && surplus !== 0) {
+        if (suffixLength === -1) {
+          suffixLength = getMatchingSuffixLength(a, b, index, bIndex);
+        }
+        if (Math.min(a.length - index, b.length - bIndex) <= suffixLength) {
+          isSplice = true;
           break;
         }
       }
@@ -620,6 +830,46 @@ const getArrayChanges = (
 
     if (isMatchFound) {
       continue;
+    }
+
+    if (isSplice) {
+      // One fixed index for the deletes, as in the trailing-block branch.
+      for (let rest = 0; rest < surplus; rest = rest + 1) {
+        changeList.push([changeType.delete, bIndex, undefined]);
+      }
+      for (let rest = bIndex; rest < bIndex - surplus; rest = rest + 1) {
+        changeList.push([changeType.insert, rest, b[rest]]);
+      }
+      finalIndices = b.length;
+      break;
+    }
+
+    /*
+     * A splice combined with in-place edits further on (one near the end
+     * defeats the suffix check above) still resumes at the distance the
+     * remaining lengths differ by, so that one distance is worth a
+     * deep-equality probe. The scan below covers it only by identity.
+     */
+    if (!isReplacePreferred && Math.abs(surplus) > LOOKAHEAD_WINDOW) {
+      const aStart = index + Math.max(surplus, 0);
+      const bStart = bIndex + Math.max(-surplus, 0);
+
+      if (
+        isBlockShift(a, b, aStart, bStart) &&
+        isShiftPreferredOverReplace(a, b, index, bIndex, aStart, bStart, LOOKAHEAD_WINDOW)
+      ) {
+        for (let deleteIdx = 0; deleteIdx < surplus; deleteIdx = deleteIdx + 1) {
+          changeList.push([changeType.delete, bIndex, undefined]);
+        }
+        for (let insertIdx = bIndex; insertIdx < bStart; insertIdx = insertIdx + 1) {
+          changeList.push([changeType.insert, insertIdx, b[insertIdx]]);
+        }
+        // Both sides resume at aStart ~ bStart, past the confirmed match.
+        finalIndices = bStart + 1;
+        bOffset = bStart - aStart;
+        index = aStart;
+        continue;
+      }
     }
 
     // Extended identity scan (see identityScanBudget above): look past the
@@ -736,6 +986,32 @@ const getArrayChanges = (
       }
     }
 
+    if (!isReplacePreferred && distantScansLeft > 0) {
+      const maxDistance = Math.max(a.length - index, b.length - bIndex) - 1;
+
+      if (maxDistance > LOOKAHEAD_WINDOW && !isResumedInPlace(a, b, index, bIndex)) {
+        distantScansLeft = distantScansLeft - 1;
+
+        const shift = findDistantShift(a, b, index, bIndex, maxDistance);
+
+        if (shift !== 0) {
+          const bStart = bIndex + Math.max(-shift, 0);
+
+          for (let deleteIdx = 0; deleteIdx < shift; deleteIdx = deleteIdx + 1) {
+            changeList.push([changeType.delete, bIndex, undefined]);
+          }
+          for (let insertIdx = bIndex; insertIdx < bStart; insertIdx = insertIdx + 1) {
+            changeList.push([changeType.insert, insertIdx, b[insertIdx]]);
+          }
+          // Both sides resume past the confirmed match, as above.
+          finalIndices = bStart + 1;
+          index = index + Math.max(shift, 0);
+          bOffset = bStart - index;
+          continue;
+        }
+      }
+    }
+
     if (isDiffable(value) && isDiffable(b[bIndex]) && isSameType(value, b[bIndex])) {
       if (typeof value === "string" && nestedStrings !== "diff") {
         // Unequal: the lookahead's k = 0 step already matched equal strings.
@@ -755,10 +1031,10 @@ const getArrayChanges = (
   }
 
   if (finalIndices < b.length) {
-    const trailingValues = b.slice(a.length + bOffset);
+    const trailingStart = a.length + bOffset;
 
-    for (const [i, trailingValue] of trailingValues.entries()) {
-      changeList.push([changeType.insert, finalIndices + i, trailingValue]);
+    for (let i = trailingStart; i < b.length; i = i + 1) {
+      changeList.push([changeType.insert, finalIndices + i - trailingStart, b[i]]);
     }
   }
 
@@ -876,6 +1152,14 @@ export interface GetChangesOptions {
    * (see NestedStringMode). Defaults to `"diff"`.
    */
   nestedStrings?: NestedStringMode;
+
+  /**
+   * Internal: describe a TOP-LEVEL string pair as runs, `[insert, i, "abc"]`
+   * and `[delete, i, count]`, instead of one change per character. Pasting
+   * or clearing a long text otherwise allocates a tuple per character that
+   * the Y.Text applier merges back into the same runs. Default false.
+   */
+  textRuns?: boolean;
 }
 
 /**
@@ -889,10 +1173,10 @@ export interface GetChangesOptions {
 export const getChanges = (
   a: Diffable,
   b: Diffable,
-  { previousA, nestedStrings = "diff" }: GetChangesOptions = {}
+  { previousA, nestedStrings = "diff", textRuns = false }: GetChangesOptions = {}
 ): Change[] => {
   if (typeof a === "string" && typeof b === "string") {
-    return getChangesText(a, b);
+    return getChangesText(a, b, textRuns);
   }
   if (Array.isArray(a) && Array.isArray(b)) {
     /*

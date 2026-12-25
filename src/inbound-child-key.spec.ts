@@ -406,7 +406,7 @@ describe("bulk child-key batches stay linear", () => {
     return kept;
   };
 
-  it("reads each added value once for a bulk add, at 4x the batch and record, and less than the key-scoped route", async () => {
+  it("reads each added value once for a bulk add, at 4x the batch and record, and no more than the key-scoped route", async () => {
     const small = makePair("annotations", makeAnnotations(SMALL_RECORD));
     const large = makePair("annotations", makeAnnotations(4 * SMALL_RECORD));
     const reference = makePair("annotations", makeAnnotations(4 * SMALL_RECORD));
@@ -420,7 +420,8 @@ describe("bulk child-key batches stay linear", () => {
     expectMirrored(reference);
     // One read per added value: linear in the batch, independent of the record.
     expect(largeAdd).toBe(4 * smallAdd);
-    expect(largeAdd).toBeLessThan(keyScoped);
+    // Not strictly less: that route reads only what differs from state too.
+    expect(largeAdd).toBeLessThanOrEqual(keyScoped);
   });
 
   it("walks the record once for a bulk delete, at 4x the batch and record, and less than the key-scoped route", async () => {

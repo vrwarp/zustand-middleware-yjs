@@ -49,19 +49,16 @@ describe("getChanges with a previous-state alignment hint", () => {
     expect(rewrites).toHaveLength(0);
   });
 
-  it("without the hint, the same splice degrades to element-wise rewrites (legacy)", () => {
+  it("without the hint, the same splice is found by deep equality", () => {
     const prev = makeSessions(0, 500);
     const next = [...prev.slice(200), { "id": 999, "cfi": "new", "t": 0 }];
     const aJson = JSON.parse(JSON.stringify(prev)) as unknown[];
 
     const changes = getChanges(aJson, next);
 
-    const rewrites = changes.filter(([type]) =>
-      type === changeType.update || type === changeType.pending);
-
-    // Not asserting the exact legacy shape — just that the hint is what
-    // makes the difference.
-    expect(rewrites.length).toBeGreaterThan(100);
+    expect(changes.filter(([type]) => type === changeType.delete)).toHaveLength(200);
+    expect(changes.filter(([type]) => type === changeType.insert)).toHaveLength(1);
+    expect(changes).toHaveLength(201);
   });
 
   it("rejects the hint when the doc diverged from the previous state (confirm fails)", () => {

@@ -11,6 +11,7 @@ import {
   toJsonElement,
   toYArrayElements,
 } from "./mapping";
+import { type InboundJsonRules, readSharedJson } from "./shared-json";
 import { type Change, type ChangeType, changeType } from "./types";
 
 /**
@@ -122,54 +123,6 @@ const isClassInstance = (value: object): boolean => {
 };
 
 /**
- * Whether doc JSON can enter store state as-is: every record, at any depth,
- * has Object.prototype as its prototype and no dangerous key, and no record
- * holds a `jsonElementKeys` array. Class instances are leaves.
- *
- * Runs over every inbound doc read (cold-start hydration included), so it
- * recurses only into objects: a primitive leaf cannot be unsafe, and leaves
- * outnumber containers several to one. The key check still runs on every
- * own key, whatever its value: a primitive "constructor" is unsafe too.
- */
-const isSafeDocJson = (json: unknown, jsonElementKeys: readonly string[]): boolean => {
-  if (Array.isArray(json)) {
-    for (const item of json) {
-      if (typeof item === "object" && item !== null && !isSafeDocJson(item, jsonElementKeys)) {
-        return false;
-      }
-    }
-
-    return true;
-  }
-  if (!isPlainRecord(json)) {
-    return true;
-  }
-  if (Object.getPrototypeOf(json) !== Object.prototype) {
-    return isClassInstance(json);
-  }
-
-  for (const key of Object.keys(json)) {
-    if (isDangerousKey(key)) {
-      return false;
-    }
-
-    const value = json[key];
-
-    if (typeof value === "object" && value !== null) {
-      // A listed array's elements must be copied (see sanitizeDocJson).
-      if (jsonElementKeys.includes(key) && Array.isArray(value)) {
-        return false;
-      }
-      if (!isSafeDocJson(value, jsonElementKeys)) {
-        return false;
-      }
-    }
-  }
-
-  return true;
-};
-
-/**
  * A sanitized deep copy of doc JSON: records are rebuilt from their own keys
  * minus the dangerous ones, arrays are copied, and class instances (binary)
  * stay leaves, as in sanitizeDocJson.
@@ -194,6 +147,83 @@ const copyDocJson = (json: unknown): unknown => {
   }
 
   return copy;
+};
+
+/**
+ * The recursive walk behind sanitizeDocJson, for a container that is not
+ * itself a `jsonElementKeys` array. Copy-on-write: a subtree that can enter
+ * store state as-is (every record has Object.prototype as its prototype and
+ * no dangerous key, and none holds a listed array) comes back by identity,
+ * and a record or array is rebuilt only once a child came back different.
+ * Checking and rebuilding are one pass on purpose: a separate check per level
+ * re-walks every safe sibling once per ancestor of an unsafe node, and a
+ * listed array makes all of its ancestors "unsafe" on every read.
+ *
+ * Runs over every inbound doc read (cold-start hydration included), so it
+ * recurses only into objects: a primitive leaf cannot be unsafe, and leaves
+ * outnumber containers several to one. The key check still runs on every
+ * own key, whatever its value: a primitive "constructor" is unsafe too.
+ */
+const sanitizeContainer = (json: object, jsonElementKeys: readonly string[]): object => {
+  if (Array.isArray(json)) {
+    const items = json as unknown[];
+    let copiedItems: unknown[] | undefined;
+
+    for (let index = 0; index < items.length; index = index + 1) {
+      const item = items[index];
+
+      if (typeof item === "object" && item !== null) {
+        const sanitizedItem = sanitizeContainer(item, jsonElementKeys);
+
+        if (sanitizedItem !== item) {
+          // Not a spread: map keeps the holes of a sparse local JSON value.
+          copiedItems = copiedItems ?? items.map((original) => original);
+          copiedItems[index] = sanitizedItem;
+        }
+      }
+    }
+
+    return copiedItems ?? items;
+  }
+
+  const isPrototypeReplaced = Object.getPrototypeOf(json) !== Object.prototype;
+
+  if (isPrototypeReplaced && isClassInstance(json)) {
+    return json;
+  }
+
+  const record = json as Record<string, unknown>;
+  const keys = Object.keys(record);
+  let rebuilt: Record<string, unknown> | undefined = isPrototypeReplaced ? {} : undefined;
+
+  for (let index = 0; index < keys.length; index = index + 1) {
+    const key = keys[index];
+    const isDropped = isDangerousKey(key);
+    const value = isDropped ? undefined : record[key];
+    let sanitized = value;
+    let isChanged = isDropped;
+
+    if (typeof value === "object" && value !== null) {
+      // A listed array's elements must be copied (see sanitizeDocJson).
+      sanitized = jsonElementKeys.includes(key) && Array.isArray(value)
+        ? copyDocJson(value)
+        : sanitizeContainer(value, jsonElementKeys);
+      isChanged = sanitized !== value;
+    }
+
+    if (rebuilt === undefined && isChanged) {
+      // First difference: every key before this one was kept unchanged.
+      rebuilt = {};
+      for (let kept = 0; kept < index; kept = kept + 1) {
+        rebuilt[keys[kept]] = record[keys[kept]];
+      }
+    }
+    if (rebuilt !== undefined && !isDropped) {
+      rebuilt[key] = sanitized;
+    }
+  }
+
+  return rebuilt ?? record;
 };
 
 /**
@@ -233,23 +263,8 @@ const sanitizeDocJson = (json: unknown, { jsonElementKeys = [], key }: DocJsonOp
   if (Array.isArray(json) && key !== undefined && jsonElementKeys.includes(key)) {
     return json.map((element) => copyDocJson(element));
   }
-  if (isSafeDocJson(json, jsonElementKeys)) {
-    return json;
-  }
-  if (Array.isArray(json)) {
-    return json.map((item) => sanitizeDocJson(item, { jsonElementKeys }));
-  }
 
-  const record = json as Record<string, unknown>;
-  const sanitized: Record<string, unknown> = {};
-
-  for (const childKey of Object.keys(record)) {
-    if (!isDangerousKey(childKey)) {
-      sanitized[childKey] = sanitizeDocJson(record[childKey], { jsonElementKeys, "key": childKey });
-    }
-  }
-
-  return sanitized;
+  return typeof json === "object" && json !== null ? sanitizeContainer(json, jsonElementKeys) : json;
 };
 
 /**
@@ -280,16 +295,26 @@ const pickKeys = (
   return picked;
 };
 
+/** Options for pickMapJson. */
+interface PickMapJsonOptions {
+  /** The state record that mirrors the map. */
+  reference?: Record<string, unknown>;
+  /** Set when the result feeds store state (see readSharedJson). */
+  rules?: InboundJsonRules;
+}
+
 /**
  * `pickKeys(map.toJSON(), keys)` without serializing the map's other keys: a
  * key outside the whitelist (a deprecated one an old document still carries,
  * another client version's, another store's) can hold a large tree that the
  * caller would discard anyway. Presence-preserving like pickKeys; ContentAny
- * values pass through as-is.
+ * values pass through as-is. With a `reference` record (the state mirroring
+ * the map), values equal to its own come back as its objects (readSharedJson).
  */
 export const pickMapJson = (
   map: yjs.Map<unknown>,
-  keys: ReadonlySet<string>
+  keys: ReadonlySet<string>,
+  { reference = {}, rules }: PickMapJsonOptions = {}
 ): Record<string, unknown> => {
   const picked: Record<string, unknown> = {};
 
@@ -298,9 +323,7 @@ export const pickMapJson = (
       continue;
     }
     if (map.has(key)) {
-      const value = map.get(key);
-
-      picked[key] = value instanceof yjs.AbstractType ? value.toJSON() : value;
+      picked[key] = readSharedJson(map.get(key), getOwnValue(reference, key), { rules, key });
     }
   }
 
@@ -345,9 +368,9 @@ const coalesceRunChanges = (changes: Change[], isMergingInserts: boolean): Chang
       previous?.[0] === changeType.delete &&
       property === previous[1]
     ) {
-      previous[2] = (previous[2] as number) + 1;
+      previous[2] = (previous[2] as number) + deleteRunLength(value);
     } else if (type === changeType.delete) {
-      coalesced.push([type, property, 1]);
+      coalesced.push([type, property, deleteRunLength(value)]);
     } else {
       coalesced.push([type, property, value]);
     }
@@ -438,6 +461,81 @@ const coalesceArrayElementRuns = (
 const coalesceArrayChanges = (changes: Change[], elementState: unknown, disableYText: boolean): Change[] =>
   { return coalesceArrayElementRuns(coalesceRunChanges(changes, false), elementState, disableYText) };
 
+/** Y.Array elements waiting to be replaced: `values` goes to `start` onward. */
+interface ElementReplacements {
+  start: number;
+  values: unknown[];
+  /** Whether the array is stored under one of `jsonElementKeys`. */
+  isJsonElements: boolean;
+}
+
+/**
+ * Replaces the elements from `index` on, with one ranged delete and one insert.
+ *
+ * In a jsonElementKeys array a replacement short of the tail goes in AFTER the
+ * elements it replaces, which are deleted once it is in. Deleting first
+ * places it between the live element before them and their tombstones, so
+ * rewriting one slot again and again leaves tombstones that Yjs can never
+ * merge: items kept, loaded and walked by every read for good. Behind them,
+ * successive tombstones share their neighbours and have consecutive clocks,
+ * so they collapse into one.
+ *
+ * Not at the tail: an element a peer appends concurrently has the same
+ * neighbours as one inserted behind the old last element, so client ids would
+ * decide whether the append stays last.
+ */
+const replaceRange = (
+  yarray: yjs.Array<unknown>,
+  index: number,
+  elements: unknown[],
+  isJsonElements: boolean
+): void => {
+  const end = index + elements.length;
+
+  if (isJsonElements && end < yarray.length) {
+    yarray.insert(end, elements);
+    yarray.delete(index, elements.length);
+  } else {
+    yarray.delete(index, elements.length);
+    yarray.insert(index, elements);
+  }
+};
+
+/** Writes the open replacement run (see replaceRange). */
+const flushReplacements = (yarray: yjs.Array<unknown>, run: ElementReplacements): void => {
+  const { isJsonElements, start, values } = run;
+
+  if (values.length === 0) {
+    return;
+  }
+
+  run.values = [];
+  replaceRange(yarray, start, values, isJsonElements);
+};
+
+/**
+ * Replaces one pending element. Whether a pending element is rewritten at all
+ * depends on what the doc holds, so these runs cannot be built up front like
+ * those of coalesceArrayElementRuns; they are collected while the list is
+ * applied. One delete + insert per element is quadratic in Yjs for the same
+ * reason as there. Deferring is safe because a replacement never changes the
+ * array's length: every index, and the previousState shift, stays valid, and
+ * no later change of the list reads an element that is still waiting.
+ */
+const replaceElement = (
+  yarray: yjs.Array<unknown>,
+  run: ElementReplacements,
+  index: number,
+  value: unknown
+): void => {
+  if (index !== run.start + run.values.length) {
+    flushReplacements(yarray, run);
+    run.start = index;
+  }
+
+  run.values.push(value);
+};
+
 const deleteRunLength = (value: unknown): number =>
    typeof value === "number" ? value : 1 ;
 
@@ -512,7 +610,14 @@ const applyChangesToSharedType = (
   // the batch-start positions previousState is indexed by (see pending).
   const initialArrayLength = sharedType instanceof yjs.Array ? sharedType.length : 0;
 
+  // Pending Y.Array elements to replace, open until any other change applies.
+  const replacements: ElementReplacements = { "start": 0, "values": [], isJsonElements };
+
   for (const [type, property, value] of effectiveChanges) {
+    if (type !== changeType.pending && sharedType instanceof yjs.Array) {
+      flushReplacements(sharedType, replacements);
+    }
+
     switch (type) {
       case changeType.insert:
       case changeType.update: {
@@ -546,11 +651,7 @@ const applyChangesToSharedType = (
             const index = property as number;
             const { values } = value as ArrayElementRun;
 
-            if (type === changeType.update) {
-              sharedType.delete(index, values.length);
-            }
-
-            sharedType.insert(index, values.map((element) => {
+            const elements = values.map((element) => {
               if (typeof element === "string") {
                 return options.disableYText ? element : stringToYText(element);
               }
@@ -565,7 +666,13 @@ const applyChangesToSharedType = (
               }
 
               return element;
-            }));
+            });
+
+            if (type === changeType.update) {
+              replaceRange(sharedType, index, elements, isJsonElements);
+            } else {
+              sharedType.insert(index, elements);
+            }
           } else if (sharedType instanceof yjs.Text) {
             sharedType.insert(property as number, value as string);
           }
@@ -770,32 +877,31 @@ const applyChangesToSharedType = (
             const stored = existing instanceof yjs.AbstractType ? existing.toJSON() : existing;
 
             if (!isDeepEqualForDiff(stored, element)) {
-              sharedType.delete(index);
-              sharedType.insert(index, [element]);
+              replaceElement(sharedType, replacements, index, element);
             }
           } else if (isTextMappingMismatch) {
-            sharedType.delete(index);
-
             const isWantsYText = !options.disableYText;
 
-            if (isWantsYText) {
-              sharedType.insert(index, [stringToYText(newValue as string)]);
-            } else {
-              sharedType.insert(index, [newValue]);
-            }
+            replaceElement(
+              sharedType,
+              replacements,
+              index,
+              isWantsYText ? stringToYText(newValue as string) : newValue
+            );
           } else {
             if (typeof newValue === "string" && !(existing instanceof yjs.Text)) {
               // Plain string diff - update directly by replacing the element
-              sharedType.delete(index);
-              sharedType.insert(index, [newValue]);
+              replaceElement(sharedType, replacements, index, newValue);
             } else if (existing instanceof yjs.AbstractType) {
               /*
                * `index` is post-application: the earlier changes of this list
                * have shifted the aligned element (the one the nested list was
                * diffed from) to exactly this position. Never reorder or
                * regroup the list's changes: that would break it, along with
-               * the previousState shift above.
+               * the previousState shift above. Replacements still waiting
+               * are written first, to keep the list's order.
                */
+              flushReplacements(sharedType, replacements);
               patchPendingChild(
                 existing as yjs.Map<unknown> | yjs.Array<unknown> | yjs.Text,
                 newValue,
@@ -804,10 +910,9 @@ const applyChangesToSharedType = (
               );
             } else {
               // Plain JSON object/array element (ContentAny): replace it with the mapped value.
-              sharedType.delete(index);
-              sharedType.insert(index, [Array.isArray(newValue)
+              replaceElement(sharedType, replacements, index, Array.isArray(newValue)
                 ? arrayToYArray(newValue, options)
-                : objectToYMap(newValue as Record<string, unknown>, options)]);
+                : objectToYMap(newValue as Record<string, unknown>, options));
             }
           }
         }
@@ -819,6 +924,10 @@ const applyChangesToSharedType = (
         break;
       }
     }
+  }
+
+  if (sharedType instanceof yjs.Array) {
+    flushReplacements(sharedType, replacements);
   }
 };
 
@@ -891,9 +1000,10 @@ export const patchSharedType = (
     sharedTypeJson = precomputedJson.value;
   } else if (syncedKeys !== undefined && sharedType instanceof yjs.Map && isPlainRecord(newState)) {
     // The whitelist below keeps only these keys: serialize nothing else.
-    sharedTypeJson = pickMapJson(sharedType, syncedKeys);
+    sharedTypeJson = pickMapJson(sharedType, syncedKeys, { "reference": newState });
   } else if (typeof (sharedType as yjs.Map<unknown>).toJSON === "function") {
-    sharedTypeJson = (sharedType as yjs.Map<unknown>).toJSON();
+    // Equal subtrees come back as newState's own objects, so the diff skips them.
+    sharedTypeJson = readSharedJson(sharedType, newState);
   } else {
     // eslint-disable-next-line @typescript-eslint/no-base-to-string
     sharedTypeJson = (sharedType as yjs.Text).toString();
@@ -914,12 +1024,13 @@ export const patchSharedType = (
    * Nested string pairs are deferred, not diffed: the applier writes a
    * primitive string whole and diffs a Y.Text child in that child's own
    * patchSharedType call, so a text diff here would only be thrown away.
-   * A top-level string pair (this call patching a Y.Text) is still diffed.
+   * A top-level string pair (this call patching a Y.Text) is still diffed,
+   * straight into the runs the applier writes.
    */
   const changes = getChanges(
     a as string | unknown[] | Record<string, unknown>,
     b as string | unknown[] | Record<string, unknown>,
-    { "nestedStrings": "defer" }
+    { "nestedStrings": "defer", "textRuns": true }
   );
 
   /*
@@ -936,6 +1047,75 @@ export const patchSharedType = (
     sharedTypeJson: a,
     isDiffedFromDoc: true,
   });
+};
+
+/** What decides whether a scoped flush patches a top-level key. */
+type ScopedKeyFilter = Pick<ScopedPatchOptions, "syncedKeys" | "backfillAbsentKeys">;
+
+/**
+ * Whether a scoped flush patches this top-level key. The one predicate behind
+ * both patchSharedTypeScoped and hasScopedChanges, so a flush skipped by the
+ * latter is always one the former would have written nothing in.
+ */
+const isOutboundKeyChanged = (
+  sharedType: yjs.Map<unknown>,
+  key: string,
+  prevRecord: Record<string, unknown>,
+  newRecord: Record<string, unknown>,
+  { syncedKeys, backfillAbsentKeys }: ScopedKeyFilter
+): boolean => {
+  if (isDangerousKey(key) || (syncedKeys !== undefined && !syncedKeys.has(key))) {
+    return false;
+  }
+
+  const prevValue = getOwnValue(prevRecord, key);
+  const nextValue = getOwnValue(newRecord, key);
+
+  const isInNewRecord = Object.hasOwn(newRecord, key);
+
+  // Functions are not stored, so a key that holds one, or held one until it
+  // was removed, has nothing to write. One that turned into data does.
+  if (nextValue instanceof Function || (prevValue instanceof Function && !isInNewRecord)) {
+    return false;
+  }
+
+  if (!Object.is(prevValue, nextValue) || isInNewRecord !== Object.hasOwn(prevRecord, key)) {
+    return true;
+  }
+
+  // A deleted key keeps its tombstone item in `_map` (`has` is false), so
+  // only a key with no item at all was never written. State still holding
+  // a deleted key is stale (a delete in this transaction, or one the
+  // key-scoped inbound patch missed), not a default to write back.
+  return backfillAbsentKeys === true && isInNewRecord && !sharedType._map.has(key);
+};
+
+/**
+ * Whether patchSharedTypeScoped, given the same arguments, has any top-level
+ * key to patch. Reads only, so a flush can find out that it has nothing to
+ * write before it opens a Yjs transaction.
+ *
+ * @param sharedType - The top-level Y.Map the store is bound to.
+ * @param newState - The post-batch state.
+ * @param previousState - The pre-batch state (batch-start capture).
+ * @param filter - The `syncedKeys` and `backfillAbsentKeys` of the flush.
+ * @returns True when at least one key would be patched.
+ */
+export const hasScopedChanges = (
+  sharedType: yjs.Map<unknown>,
+  newState: unknown,
+  previousState: unknown,
+  filter: ScopedKeyFilter
+): boolean => {
+  const prevRecord: Record<string, unknown> = isPlainRecord(previousState) ? previousState : {};
+  const newRecord: Record<string, unknown> = isPlainRecord(newState) ? newState : {};
+  const isChanged = (key: string): boolean => {
+    return isOutboundKeyChanged(sharedType, key, prevRecord, newRecord, filter);
+  };
+
+  return Object.keys(newRecord).some(isChanged)
+    // Only a removed key is left to find: the rest were checked above.
+    || Object.keys(prevRecord).some((key) => !Object.hasOwn(newRecord, key) && isChanged(key));
 };
 
 /**
@@ -983,39 +1163,39 @@ export const patchSharedTypeScoped = (
   const newRecord: Record<string, unknown> = isPlainRecord(newState) ? newState : {};
   const options: ScopedKeyOptions = { atomicKeys, disableYText, yTextKeys, jsonElementKeys, unappliedInboundTargets };
 
-  const keys = new Set<string>([...Object.keys(prevRecord), ...Object.keys(newRecord)]);
-
-  for (const key of keys) {
-    if (isDangerousKey(key)) {
-      continue;
-    }
-    if (syncedKeys !== undefined && !syncedKeys.has(key)) {
-      continue;
-    }
-
-    const prevValue = getOwnValue(prevRecord, key);
-    const nextValue = getOwnValue(newRecord, key);
-
-    if (prevValue instanceof Function || nextValue instanceof Function) {
-      continue;
-    }
-
-    const hasPresenceChanged = Object.hasOwn(newRecord, key) !== Object.hasOwn(prevRecord, key);
-    // A deleted key keeps its tombstone item in `_map` (`has` is false), so
-    // only a key with no item at all was never written. State still holding
-    // a deleted key is stale (a delete in this transaction, or one the
-    // key-scoped inbound patch missed), not a default to write back.
-    const isNeverWritten = backfillAbsentKeys === true
-      && Object.hasOwn(newRecord, key)
-      && !sharedType._map.has(key);
-
+  for (const key of unionOfKeys(prevRecord, newRecord)) {
     // The Object.is fast path: untouched keys are skipped entirely.
-    if (!hasPresenceChanged && !isNeverWritten && Object.is(prevValue, nextValue)) {
+    if (!isOutboundKeyChanged(sharedType, key, prevRecord, newRecord, { syncedKeys, backfillAbsentKeys })) {
       continue;
     }
 
     scopedPatchKey(sharedType, key, prevRecord, newRecord, options);
   }
+};
+
+/**
+ * The own enumerable keys of `prev`, then those only `next` has: the order
+ * of a Set union, which decides the order of the doc writes.
+ *
+ * This runs at every level a scoped flush descends, on every write, usually
+ * to find one changed key. So there is no Set and no concatenated copy: the
+ * key list of `prev` is extended in place, and an immutable update keeps key
+ * order, so most keys of `next` match by position without a lookup.
+ */
+const unionOfKeys = (prev: Record<string, unknown>, next: Record<string, unknown>): string[] => {
+  const keys = Object.keys(prev);
+  const prevLength = keys.length;
+  let position = 0;
+
+  for (const key of Object.keys(next)) {
+    if (position < prevLength && keys[position] === key) {
+      position = position + 1;
+    } else if (!Object.prototype.propertyIsEnumerable.call(prev, key)) {
+      keys.push(key);
+    }
+  }
+
+  return keys;
 };
 
 /**
@@ -1089,6 +1269,7 @@ const scopedPatchKey = (
      * match the legacy pending path for this array exactly.
      */
     const previousElements = toYArrayElements(prevValue);
+    const nextElements = toYArrayElements(nextValue);
 
     /*
      * While an inbound batch is unapplied, the doc array may hold remote
@@ -1098,9 +1279,22 @@ const scopedPatchKey = (
      */
     const isDiffedFromPreviousState = unappliedInboundTargets !== undefined &&
       isArrayStructureUnchanged(existing, previousElements.length, unappliedInboundTargets);
-    const changes = isDiffedFromPreviousState
-      ? getChanges(previousElements, nextValue, { "nestedStrings": "defer", "previousA": prevValue })
-      : getChanges(existing.toJSON() as unknown[], nextValue, { "nestedStrings": "defer", "previousA": prevValue });
+    /*
+     * Positions line up with previousState: elements both states share by
+     * identity need no work, exactly like an identity-equal record branch,
+     * so only the window between them is read from the doc and diffed. An
+     * array the doc holds at another length, or that an unapplied inbound
+     * batch may have restructured, is still diffed whole.
+     */
+    const isAligned = isDiffedFromPreviousState ||
+      (unappliedInboundTargets === undefined && existing.length === previousElements.length);
+    const changes = isAligned
+      ? getAlignedArrayChanges(existing, previousElements, nextElements, isDiffedFromPreviousState)
+      : getChanges(existing.toJSON() as unknown[], nextElements, { "nestedStrings": "defer", "previousA": previousElements });
+
+    if (changes.length === 0) {
+      return;
+    }
 
     applyChangesToSharedType(
       existing,
@@ -1125,9 +1319,7 @@ const scopedPatchKey = (
     isPlainRecord(nextValue) &&
     existing instanceof yjs.Map
   ) {
-    const childKeys = new Set<string>([...Object.keys(prevValue), ...Object.keys(nextValue)]);
-
-    for (const childKey of childKeys) {
+    for (const childKey of unionOfKeys(prevValue, nextValue)) {
       if (isDangerousKey(childKey)) {
         continue;
       }
@@ -1135,7 +1327,16 @@ const scopedPatchKey = (
       const prevChild = getOwnValue(prevValue, childKey);
       const nextChild = getOwnValue(nextValue, childKey);
 
-      if (prevChild instanceof Function || nextChild instanceof Function) {
+      // Nearly every sibling of an edited key ends here. A defined value on
+      // both sides also proves presence on both, so nothing else to look up.
+      if (prevChild !== undefined && Object.is(prevChild, nextChild)) {
+        continue;
+      }
+      // Functions are not stored (see isOutboundKeyChanged).
+      if (
+        nextChild instanceof Function ||
+        (prevChild instanceof Function && !Object.hasOwn(nextValue, childKey))
+      ) {
         continue;
       }
 
@@ -1179,6 +1380,98 @@ const scopedPatchKey = (
     // serializing and diffing the subtree twice.
     { ...mappingOptions, "isDiffedFromDoc": true, "previousState": prevRecord, "sharedTypeJson": a }
   );
+};
+
+/**
+ * Diffs a Y.Array whose positions match `previousElements` toward
+ * `nextElements`, reading from the doc only the elements between the leading
+ * and the trailing ones both states share by identity.
+ *
+ * Why: serializing the whole array to append one entry made every write to a
+ * long log O(array) in garbage and deep comparisons. An element both states
+ * share costs one pointer comparison instead.
+ *
+ * The shared tail still takes part in the diff, as the previous state's own
+ * elements: the differ's lookahead then sees the array it always saw and
+ * emits the same list a full doc-vs-new diff would.
+ *
+ * @param yarray - The Y.Array to diff.
+ * @param previousElements - The batch-start state, in stored form.
+ * @param nextElements - The new state, in stored form.
+ * @param isDiffedFromPreviousState - Diff from the previous state alone, not
+ * the doc (which may hold remote edits state has not seen).
+ * @returns The change list, in the coordinates of the whole array.
+ */
+const getAlignedArrayChanges = (
+  yarray: yjs.Array<unknown>,
+  previousElements: unknown[],
+  nextElements: unknown[],
+  isDiffedFromPreviousState: boolean
+): Change[] => {
+  const sharedLength = Math.min(previousElements.length, nextElements.length);
+  let prefix = 0;
+
+  while (prefix < sharedLength && Object.is(previousElements[prefix], nextElements[prefix])) {
+    prefix = prefix + 1;
+  }
+
+  // Limited to what the prefix left over: in [x, x, x] -> [x, x] an element
+  // must not count towards both ends.
+  let previousEnd = previousElements.length;
+  let nextEnd = nextElements.length;
+
+  while (
+    previousEnd > prefix &&
+    nextEnd > prefix &&
+    Object.is(previousElements[previousEnd - 1], nextElements[nextEnd - 1])
+  ) {
+    previousEnd = previousEnd - 1;
+    nextEnd = nextEnd - 1;
+  }
+
+  if (previousEnd === prefix && nextEnd === prefix) {
+    return [];
+  }
+
+  const previousWindow = previousElements.slice(prefix);
+  // How many elements of the window come from the doc. A pure insert or a
+  // pure removal does not depend on the doc's content.
+  const docCount = isDiffedFromPreviousState || nextEnd === prefix ? 0 : previousEnd - prefix;
+  let currentWindow = previousWindow;
+
+  if (docCount > 0) {
+    currentWindow = [...previousWindow];
+
+    for (const [offset, element] of yarray.slice(prefix, previousEnd).entries()) {
+      currentWindow[offset] = element instanceof yjs.AbstractType ? element.toJSON() as unknown : element;
+    }
+  }
+
+  const changes = getChanges(
+    currentWindow,
+    nextElements.slice(prefix),
+    { "nestedStrings": "defer", "previousA": previousWindow }
+  );
+  // Inserts minus deletes so far: maps a pending index back to the window
+  // position its element was diffed from (the differ emits left to right).
+  let shift = 0;
+
+  return changes.map(([type, property, value]): Change => {
+    const index = property as number;
+
+    if (type === changeType.insert) {
+      shift = shift + 1;
+    } else if (type === changeType.delete) {
+      shift = shift - 1;
+    } else if (type === changeType.pending && index - shift >= docCount && Array.isArray(value)) {
+      // Diffed from a state element, not from the doc's JSON: drop the
+      // nested list so that the applier re-diffs the child itself.
+      return [type, index + prefix, undefined];
+    }
+
+    // The applier addresses the whole array: undo the window's offset.
+    return [type, index + prefix, value];
+  });
 };
 
 /**
@@ -1343,31 +1636,60 @@ export const assertScopedDiffConvergence = (
   }
 };
 
-const applyChangesToString = (initialString: string, stringChanges: Change[]): string => {
-  let revisedString = initialString;
+const applyChangesToArray = (initialArray: unknown[], arrayChanges: Change[]): unknown[] => {
+  const revisedArray = [...initialArray];
+  // Without an insert or a delete every element keeps its index.
+  const isShifting = arrayChanges.some(([type]) => type === changeType.insert || type === changeType.delete);
 
-  // Apply per-character text changes as runs: one slice per run instead of
-  // one whole-string rebuild per character.
-  for (const [type, index, value] of coalesceTextChanges(stringChanges)) {
+  /*
+   * Changes are applied strictly in list order, in the SAME sequential
+   * post-application coordinates applyChangesToSharedType uses when applying
+   * this change list to a Y.Array (they are not original-array coordinates:
+   * assuming those patched [1, 2, 3] toward [2] into [3]).
+   *
+   * getArrayChanges emits them left to right, so one forward pass rebuilds
+   * the array: everything before a change's index is final by the time it
+   * is applied. A splice per change moved the whole tail each time, which
+   * made a remote block insert or removal of k elements O(k * n).
+   */
+  // The next element of `initialArray` that is not in the result yet.
+  let next = initialArray.length;
+
+  if (isShifting) {
+    next = Math.min(arrayChanges[0][1] as number, initialArray.length);
+    revisedArray.length = next;
+  }
+
+  for (const [type, index, value] of arrayChanges) {
+    const idx = index as number;
+
+    // Untouched elements up to this change.
+    while (revisedArray.length < idx && next < initialArray.length) {
+      revisedArray.push(initialArray[next]);
+      next = next + 1;
+    }
+
     switch (type) {
       case changeType.insert: {
-        const idx = index as number;
-        const left = revisedString.slice(0, idx);
-        const right = revisedString.slice(idx);
+        revisedArray.push(value);
+        break;
+      }
+      case changeType.update: {
+        revisedArray[idx] = value;
+        next = next + 1;
+        break;
+      }
+      case changeType.pending: {
+        const element = initialArray[isShifting ? next : idx];
 
-        revisedString = left + (value as string) + right;
+        revisedArray[idx] = applyChanges(element as unknown[] | Record<string, unknown>, value as Change[]);
+        next = next + 1;
         break;
       }
       case changeType.delete: {
-        const idx = index as number;
-        const left = revisedString.slice(0, idx);
-        const right = revisedString.slice(idx + deleteRunLength(value));
-
-        revisedString = left + right;
+        next = next + 1;
         break;
       }
-      case changeType.update:
-      case changeType.pending:
       case changeType.none:
       default: {
         break;
@@ -1375,71 +1697,71 @@ const applyChangesToString = (initialString: string, stringChanges: Change[]): s
     }
   }
 
-  return revisedString;
-};
-
-const applyChangesToArray = (initialArray: unknown[], arrayChanges: Change[]): unknown[] => {
-  const revisedArray = [...initialArray];
-
-  /*
-   * Changes are applied strictly in list order with evolving indices — the
-   * SAME interpretation applyChangesToSharedType uses when applying this
-   * change list to a Y.Array (getArrayChanges emits indices in sequential
-   * post-application coordinates, not original-array coordinates). The
-   * previous strategy here — all deletes first, in descending index order —
-   * assumed original coordinates and silently corrupted arrays whose change
-   * lists mixed lookahead deletes with trailing deletes (e.g. patching
-   * [1, 2, 3] toward [2] produced [3]), diverging the store from the doc.
-   */
-  for (const [type, index, value] of arrayChanges) {
-    const idx = index as number;
-
-    switch (type) {
-      case changeType.insert: {
-        revisedArray.splice(idx, 0, value);
-        break;
-      }
-      case changeType.update: {
-        revisedArray[idx] = value;
-        break;
-      }
-      case changeType.pending: {
-        revisedArray[idx] = applyChanges(revisedArray[idx] as string | unknown[] | Record<string, unknown>, value as Change[]);
-        break;
-      }
-      case changeType.delete: {
-        // Mirror the Y.Array applier's clamp: an out-of-range delete removes
-        // the last element (a no-op on an empty array).
-        revisedArray.splice(revisedArray.length <= idx ? revisedArray.length - 1 : idx, 1);
-        break;
-      }
-      case changeType.none:
-      default: {
-        break;
-      }
-    }
+  while (next < initialArray.length) {
+    revisedArray.push(initialArray[next]);
+    next = next + 1;
   }
 
   return revisedArray;
 };
 
+/**
+ * A copy of `record` without the `omitted` keys, built in one pass (rather
+ * than with the delete operator). An own "__proto__" key stays a data
+ * property; assigning it would set the prototype.
+ */
+const omitKeys = (record: Record<string, unknown>, omitted: ReadonlySet<string>): Record<string, unknown> => {
+  const kept: Record<string, unknown> = {};
+
+  for (const key of Object.keys(record)) {
+    if (omitted.has(key)) {
+      continue;
+    }
+    if (key === "__proto__") {
+      Object.defineProperty(kept, key, {
+        "configurable": true,
+        "enumerable": true,
+        "value": record[key],
+        "writable": true,
+      });
+    } else {
+      kept[key] = record[key];
+    }
+  }
+
+  return kept;
+};
+
+/**
+ * Whether replicated data may write or remove `key` of a state record.
+ * Functions (store actions) are never replicated, so replicated data under
+ * the same key (schema drift, a foreign writer) must not replace one.
+ */
+const isPatchableKey = (record: Record<string, unknown>, key: string): boolean =>
+  { return !isDangerousKey(key) && !(getOwnValue(record, key) instanceof Function) };
+
 const applyChangesToObject = (initialObject: Record<string, unknown>, objectChanges: Change[]): Record<string, unknown> => {
-  const revisedObject = { ...initialObject };
   /*
-   * Deleted keys are removed in one pass at the end: rebuilding the record
-   * once per delete made k deletes from an n-key record O(n * k).
+   * Deleted keys are left out of the copy, in one pass for all of them:
+   * rebuilding the record once per delete made k deletes from an n-key
+   * record O(n * k). getRecordChanges never deletes and writes one key in
+   * one list, so the deletes can go first.
    */
   let deletedKeys: Set<string> | undefined;
+
+  for (const [type, property] of objectChanges) {
+    if (type === changeType.delete && isPatchableKey(initialObject, property as string)) {
+      deletedKeys = deletedKeys ?? new Set<string>();
+      deletedKeys.add(property as string);
+    }
+  }
+
+  const revisedObject = deletedKeys === undefined ? { ...initialObject } : omitKeys(initialObject, deletedKeys);
 
   for (const [type, property, value] of objectChanges) {
     const prop = property as string;
 
-    if (prop === "__proto__" || prop === "constructor" || prop === "prototype") {
-      continue;
-    }
-    // Functions (store actions) are never replicated, so replicated data
-    // under the same key (schema drift, a foreign writer) must not replace one.
-    if (getOwnValue(revisedObject, prop) instanceof Function) {
+    if (!isPatchableKey(initialObject, prop)) {
       continue;
     }
 
@@ -1447,21 +1769,13 @@ const applyChangesToObject = (initialObject: Record<string, unknown>, objectChan
       case changeType.insert:
       case changeType.update: {
         revisedObject[prop] = value;
-        // getRecordChanges never deletes and writes one key in one list;
-        // should a later write follow a delete anyway, it must not be lost.
-        deletedKeys?.delete(prop);
         break;
       }
       case changeType.pending: {
-        revisedObject[prop] = applyChanges(revisedObject[prop] as string | unknown[] | Record<string, unknown>, value as Change[]);
-        deletedKeys?.delete(prop);
+        revisedObject[prop] = applyChanges(revisedObject[prop] as unknown[] | Record<string, unknown>, value as Change[]);
         break;
       }
-      case changeType.delete: {
-        deletedKeys = deletedKeys ?? new Set<string>();
-        deletedKeys.add(prop);
-        break;
-      }
+      case changeType.delete:
       case changeType.none:
       default: {
         break;
@@ -1469,27 +1783,88 @@ const applyChangesToObject = (initialObject: Record<string, unknown>, objectChan
     }
   }
 
-  if (deletedKeys === undefined) {
-    return revisedObject;
-  }
-
-  // Filter keys to avoid the delete operator. Object.fromEntries keeps an own
-  // "__proto__" key as a data property; assignment would set the prototype.
-  return Object.fromEntries(Object.entries(revisedObject).filter(([p]) => !deletedKeys.has(p)));
+  return revisedObject;
 };
 
+/**
+ * Applies a change list computed with `nestedStrings: "update"`: strings are
+ * replaced whole there, so only arrays and records are ever patched.
+ */
 const applyChanges = (
-  state: string | unknown[] | Record<string, unknown>,
+  state: unknown[] | Record<string, unknown>,
   changes: Change[]
 ): unknown => {
-  if (typeof state === "string") {
-    return applyChangesToString(state, changes);
-  }
   if (Array.isArray(state)) {
     return applyChangesToArray(state, changes);
   }
 
   return applyChangesToObject(state, changes);
+};
+
+/**
+ * Drops the changes of an inbound list that the state appliers would ignore.
+ *
+ * The record applier skips a change to a key that holds a function in
+ * state (actions are never replicated) and one to a dangerous key. Nothing
+ * writes such a key back to the doc, so the diff names it again on every
+ * inbound batch, and applying a list that only holds skipped changes still
+ * copied the record and every record above it: one doc key named like an
+ * action gave the store a new state object, and notified every subscriber,
+ * on each foreign transaction. Dropping those changes first, along with the
+ * pending changes they leave empty, keeps the unchanged records' identity.
+ *
+ * When no change is dropped, `changes` itself comes back, uncopied.
+ */
+const withoutIgnoredChanges = (state: unknown, changes: Change[]): Change[] => {
+  const isArray = Array.isArray(state);
+
+  // Array indices are sequential: after an insert or a delete they no longer
+  // name elements of `state`. The array is rebuilt for that change anyway.
+  if (isArray && changes.some(([type]) => type !== changeType.pending && type !== changeType.update)) {
+    return changes;
+  }
+
+  let kept: Change[] | undefined;
+  let position = 0;
+
+  for (const change of changes) {
+    const [type, property, value] = change;
+    let next: Change | undefined = change;
+    let child: unknown;
+
+    if (isArray) {
+      child = state[property as number];
+    } else if (isPlainRecord(state)) {
+      child = state[property as string];
+
+      // The own-property check comes last: it is only needed to tell an
+      // action from an inherited member (an inserted "toString" key).
+      if (
+        (typeof child === "function" && Object.hasOwn(state, property as string)) ||
+        isDangerousKey(property as string)
+      ) {
+        next = undefined;
+      }
+    }
+
+    if (next !== undefined && type === changeType.pending) {
+      const childChanges = withoutIgnoredChanges(child, value as Change[]);
+
+      if (childChanges !== value) {
+        next = childChanges.length === 0 ? undefined : [type, property, childChanges];
+      }
+    }
+
+    if (next !== change) {
+      kept = kept ?? changes.slice(0, position);
+    }
+    if (kept !== undefined && next !== undefined) {
+      kept.push(next);
+    }
+    position = position + 1;
+  }
+
+  return kept ?? changes;
 };
 
 /**
@@ -1542,11 +1917,13 @@ export const patchState = <T>(
     });
   }
 
+  changes = withoutIgnoredChanges(oldState, changes);
+
   if (changes.length === 0) {
     return oldState;
   }
 
-  return applyChanges(oldState as string | unknown[] | Record<string, unknown>, changes) as T;
+  return applyChanges(oldState as unknown[] | Record<string, unknown>, changes) as T;
 };
 
 /**
@@ -1574,6 +1951,13 @@ export interface InboundStateOptions {
    * keys are plain JSON in the doc and are copied on their way into state.
    */
   jsonElementKeys?: readonly string[];
+
+  /**
+   * Set when the doc JSON comes from readInboundJson, which already made it
+   * safe for store state: sanitizing it again would walk the whole state and
+   * replace the state objects it reuses with copies.
+   */
+  isSanitized?: boolean;
 }
 
 /**
@@ -1596,10 +1980,10 @@ export interface InboundStateOptions {
 export const computeInboundState = <T>(
   currentState: T,
   newState: unknown,
-  { syncedKeys, suppressTopLevelDeleteKeys, jsonElementKeys }: InboundStateOptions = {}
+  { syncedKeys, suppressTopLevelDeleteKeys, jsonElementKeys, isSanitized = false }: InboundStateOptions = {}
 ): T => {
   const patchOptions: PatchStateOptions = { suppressTopLevelDeleteKeys };
-  const docJson = sanitizeDocJson(newState, { jsonElementKeys });
+  const docJson = isSanitized ? newState : sanitizeDocJson(newState, { jsonElementKeys });
 
   if (syncedKeys === undefined) {
     return patchState(currentState, docJson as T, patchOptions);
@@ -1664,7 +2048,7 @@ export const computeInboundState = <T>(
 export const patchStore = <S>(
   store: StoreApi<S>,
   newState: unknown,
-  { syncedKeys, suppressTopLevelDeleteKeys, jsonElementKeys }: InboundStateOptions = {}
+  { syncedKeys, suppressTopLevelDeleteKeys, jsonElementKeys, isSanitized }: InboundStateOptions = {}
 ): void => {
   /*
    * Not cloned: computeInboundState never mutates its input, and returns it
@@ -1678,11 +2062,45 @@ export const patchStore = <S>(
     syncedKeys,
     suppressTopLevelDeleteKeys,
     jsonElementKeys,
+    isSanitized,
   });
 
   if (!Object.is(nextState, oldState)) {
     store.setState(nextState, true); // Replace with the patched state.
   }
+};
+
+const getInboundJsonRules = (listedKeys: readonly string[] | undefined): InboundJsonRules => {
+  const jsonElementKeys = listedKeys ?? [];
+
+  return {
+    jsonElementKeys,
+    "sanitize": (json, key) => sanitizeDocJson(json, { jsonElementKeys, key }),
+    "copy": copyDocJson,
+  };
+};
+
+/**
+ * Store-safe JSON of the data map for a full inbound patch, reusing the
+ * objects of `state` for every subtree the doc agrees with. Pass it to
+ * computeInboundState or patchStore with `isSanitized`.
+ *
+ * @param dataMap - The Y.Map to read.
+ * @param state - The current store state.
+ * @param options - The whitelist and the `jsonElementKeys` mapping option.
+ * @returns The replicated part of the doc as JSON.
+ */
+export const readInboundJson = (
+  dataMap: yjs.Map<unknown>,
+  state: unknown,
+  { syncedKeys, jsonElementKeys }: Pick<InboundStateOptions, "syncedKeys" | "jsonElementKeys"> = {}
+): Record<string, unknown> => {
+  const rules = getInboundJsonRules(jsonElementKeys);
+  const reference = isPlainRecord(state) ? state : {};
+
+  return syncedKeys === undefined
+    ? readSharedJson(dataMap, reference, { rules }) as Record<string, unknown>
+    : pickMapJson(dataMap, syncedKeys, { reference, rules });
 };
 
 /** A store-relative path to a changed node: top-level key, then descendants. */
@@ -1701,13 +2119,15 @@ const absent = Symbol("absent");
  * Store-safe JSON of a doc value: a shared type is serialized, anything else
  * is already JSON. `options.key` is the key the value is stored under, so the
  * elements of a `jsonElementKeys` array come back as copies (sanitizeDocJson).
+ * What equals `stateValue` comes back as its own objects (readSharedJson).
  */
-const readDocJson = (value: unknown, options: DocJsonOptions): unknown =>
-  { return sanitizeDocJson(value instanceof yjs.AbstractType ? value.toJSON() : value, options) };
+const readDocJson = (value: unknown, stateValue: unknown, { jsonElementKeys, key }: DocJsonOptions): unknown =>
+  { return readSharedJson(value, stateValue, { "rules": getInboundJsonRules(jsonElementKeys), key }) };
 
 const readDocJsonAtPath = (
   dataMap: yjs.Map<unknown>,
   path: InboundPath,
+  stateValue: unknown,
   jsonElementKeys: readonly string[] | undefined
 ): unknown => {
   let node: unknown = dataMap;
@@ -1732,7 +2152,7 @@ const readDocJsonAtPath = (
     }
   }
 
-  return readDocJson(node, { jsonElementKeys, "key": String(path.at(-1)) });
+  return readDocJson(node, stateValue, { jsonElementKeys, "key": String(path.at(-1)) });
 };
 
 /** The Y.Map at `path` (map keys only), or undefined when a step is missing or not a Y.Map. */
@@ -1832,7 +2252,8 @@ const setStateAtPath = (
 
 /** A node of the trie of kept paths that minimizeInboundPaths walks. */
 interface PathTrieNode {
-  children: Map<string, PathTrieNode>;
+  /** Allocated with the first child: most nodes are leaves (changed keys). */
+  children?: Map<string, PathTrieNode>;
   isKept: boolean;
 }
 
@@ -1854,7 +2275,7 @@ export const minimizeInboundPaths = (paths: readonly InboundPath[]): InboundPath
 
   sorted.sort((left, right) => left.length - right.length);
 
-  const root: PathTrieNode = { "children": new Map(), "isKept": false };
+  const root: PathTrieNode = { "isKept": false };
   const kept: InboundPath[] = [];
 
   for (const path of sorted) {
@@ -1866,10 +2287,11 @@ export const minimizeInboundPaths = (paths: readonly InboundPath[]): InboundPath
       }
 
       const segment = String(step);
-      let child = node.children.get(segment);
+      let child = node.children?.get(segment);
 
       if (child === undefined) {
-        child = { "children": new Map(), "isKept": false };
+        child = { "isKept": false };
+        node.children = node.children ?? new Map();
         node.children.set(segment, child);
       }
       node = child;
@@ -2010,7 +2432,7 @@ const applyChangedKeys = (
       continue;
     }
 
-    const docValue = readDocJson(docMap.get(key), { jsonElementKeys, key });
+    const docValue = readDocJson(docMap.get(key), stateValue, { jsonElementKeys, key });
     const patched = isInState ? reconcileStateValue(stateValue, docValue) : docValue;
 
     if (!isInState || !Object.is(patched, stateValue)) {
@@ -2026,17 +2448,23 @@ const applyChangedKeys = (
     return next;
   }
 
-  // Built by filtering rather than the delete operator. Object.fromEntries
-  // keeps an own "__proto__" key as a data property, as applyChangesToObject
-  // does; plain assignment would set the prototype.
-  const filtered: Record<string, unknown> = Object.fromEntries(
-    Object.entries(next).filter(([key]) => !removedKeys.has(key))
-  );
+  const filtered = omitKeys(next, removedKeys);
 
   owned.add(filtered);
 
   return filtered;
 };
+
+/** The changed keys of one parent map. */
+interface ChangedKeyGroup {
+  parentPath: InboundPath;
+  keys: string[];
+}
+
+/** Whether `path` names a key directly under `parentPath`. */
+const isKeyUnder = (parentPath: InboundPath, path: InboundPath): boolean =>
+  { return path.length === parentPath.length + 1 &&
+    parentPath.every((step, index) => step === path[index]) };
 
 /**
  * Path-scoped inbound patch: reconciles ONLY the branches named by `paths`
@@ -2092,7 +2520,10 @@ export const computeInboundStateForPaths = <T>(
   { syncedKeys, keyPaths = [], jsonElementKeys }: InboundPathOptions = {}
 ): T | undefined => {
   const keyPathSet = new Set(keyPaths);
-  const changedKeysByParent = new Map<string, { parentPath: InboundPath; keys: string[] }>();
+  const changedKeysByParent = new Map<string, ChangedKeyGroup>();
+  // An event lists all its keys in a row, so siblings mostly follow each
+  // other: those skip building the parent's id (and path) again.
+  let lastGroup: ChangedKeyGroup | undefined;
   const nodePaths: InboundPath[] = [];
 
   // Key paths first: of two equal paths the key path is kept, because it
@@ -2106,12 +2537,14 @@ export const computeInboundStateForPaths = <T>(
       continue;
     }
     if (keyPathSet.has(path)) {
-      const parentPath = path.slice(0, -1);
-      const parentId = JSON.stringify(parentPath);
-      const group = changedKeysByParent.get(parentId) ?? { parentPath, "keys": [] };
+      if (lastGroup === undefined || !isKeyUnder(lastGroup.parentPath, path)) {
+        const parentPath = path.slice(0, -1);
+        const parentId = JSON.stringify(parentPath);
 
-      group.keys.push(String(path.at(-1)));
-      changedKeysByParent.set(parentId, group);
+        lastGroup = changedKeysByParent.get(parentId) ?? { parentPath, "keys": [] };
+        changedKeysByParent.set(parentId, lastGroup);
+      }
+      lastGroup.keys.push(String(path.at(-1)));
     } else {
       nodePaths.push(path);
     }
@@ -2137,8 +2570,8 @@ export const computeInboundStateForPaths = <T>(
   }
 
   for (const path of nodePaths) {
-    const docValue = readDocJsonAtPath(dataMap, path, jsonElementKeys);
     const stateValue = readStateAtPath(next, path);
+    const docValue = readDocJsonAtPath(dataMap, path, stateValue, jsonElementKeys);
 
     if (docValue === absent || stateValue === absent) {
       return undefined;

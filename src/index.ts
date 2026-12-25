@@ -5,17 +5,25 @@ import type {
 } from "zustand";
 import { isDeepEqualForDiff } from "./diff";
 import { isDevEnvironment } from "./env";
+import {
+  createUnappliedTargets,
+  getInboundEvents,
+  getScopeEvents,
+  type InboundEvent,
+  recordUnappliedEvent,
+  type UnappliedTargets,
+} from "./inbound-events";
 import { toJsonElement } from "./mapping";
 import {
   assertScopedDiffConvergence,
   computeInboundState,
   computeInboundStateForPaths,
-  getEventPathWithoutIndices,
+  hasScopedChanges,
   type InboundPath,
   patchSharedType,
   patchSharedTypeScoped,
   patchStore,
-  pickMapJson,
+  readInboundJson,
   truncateAtArrayIndex,
   UNCOUNTED_ARRAY_INDEX,
 } from "./patching";
@@ -227,6 +235,24 @@ export interface YjsStoreHandle {
   flush: () => void;
   /** True once the schema-version poison pill permanently halted sync. */
   isObsolete: () => boolean;
+  /**
+   * Disconnects the store from the doc so both can be garbage collected
+   * independently. The doc otherwise references every store ever created on
+   * it, so a store with a shorter life than its doc (one per component, route
+   * or `scope` key) must be destroyed when its owner goes away: in the cleanup
+   * of the React effect that owns it, or on a route change.
+   *
+   * A pending set() is written to the doc first. After that the store keeps
+   * working locally: its set() calls no longer reach the doc, and remote
+   * changes (including one received but not yet applied) no longer reach it.
+   * The doc's data is left alone, and hasHydrated / whenHydrated keep their
+   * values, so a promise still pending stays pending. Idempotent and
+   * permanent: create a new store to sync again.
+   *
+   * @example
+   * useEffect(() =\> () =\> getYjsStoreHandle(store).destroy(), [store]);
+   */
+  destroy: () => void;
 }
 
 /**
@@ -255,6 +281,19 @@ type YjsImpl = <T>(
   config: StateCreator<T>,
   options?: YjsOptions
 ) => StateCreator<T>;
+
+/** What an outbound flush that threw was diffing, until the next batch. */
+interface FailedFlush<S> {
+  baseline: S;
+  state: S;
+}
+
+/**
+ * Whether a Y.Map holds no key. `Y.Map#size` builds an array of every entry
+ * to count them; this stops at the first one.
+ */
+const isEmptyMap = (map: yjs.Map<unknown>): boolean =>
+  map.keys().next().done === true;
 
 /**
  * What a store's flush wrote, recorded in the meta of a transaction it shares
@@ -358,10 +397,11 @@ const yjsImpl: YjsImpl = <S>(
   /**
    * The JSON of every key this store replicates in a whole-map read. With
    * syncedKeys only those keys are serialized: a foreign key's tree would be
-   * discarded by the inbound whitelist anyway.
+   * discarded by the inbound whitelist anyway. Subtrees equal to `state`'s
+   * come back as its own objects, already safe for state (`isSanitized`).
    */
-  const readReplicatedJson = (dataMap: yjs.Map<unknown>): Record<string, unknown> =>
-    { return syncedKeySet ? pickMapJson(dataMap, syncedKeySet) : dataMap.toJSON() };
+  const readReplicatedJson = (dataMap: yjs.Map<unknown>, state: unknown): Record<string, unknown> =>
+    { return readInboundJson(dataMap, state, { "syncedKeys": syncedKeySet, jsonElementKeys }) };
 
   // Permanent kill switch: once set, no further inbound or outbound sync occurs.
   let isObsolete = false;
@@ -401,10 +441,18 @@ const yjsImpl: YjsImpl = <S>(
       });
     }
 
+    // True once sync is off for good: the poison pill fired, or destroy().
+    let isDetached = isObsolete;
+    /** Read through a call where a user callback may just have changed it. */
+    const hasDetached = (): boolean => isDetached;
+    /** Replaced once the doc listener it removes exists, at the end of setup. */
+    let detach: () => void = () => undefined;
+
     // Initialize the loading state.
     let isLoaded = false;
+    const loadedDataMap = isObsolete ? undefined : getDataMap();
 
-    if (!isObsolete && (getDataMap()?.size ?? 0) > 0) {
+    if (loadedDataMap !== undefined && !isEmptyMap(loadedDataMap)) {
       isLoaded = true;
       onLoaded?.();
     }
@@ -447,7 +495,7 @@ const yjsImpl: YjsImpl = <S>(
     // The shared types those unapplied transactions changed (their event
     // targets), each with the keys they changed in it when it is a Y.Map,
     // for the same-tick flush's three-way array merge.
-    let unappliedInboundTargets: Map<yjs.AbstractType<unknown>, Set<string>> | undefined;
+    let unappliedInboundTargets: UnappliedTargets | undefined;
 
     /*
      * The doc state an inbound patch is applying right now. A middleware
@@ -542,8 +590,10 @@ const yjsImpl: YjsImpl = <S>(
       batchPreviousState = undefined;
 
       // The poison pill may have fired after this flush was queued (a remote
-      // schema bump in the same tick): never write legacy state over it.
-      if (isObsolete) {
+      // schema bump in the same tick), or the newer schema may be in the doc
+      // before this store's listener has seen it (flush() or destroy() from
+      // another store's onObsolete): never write legacy state over it.
+      if (isDetached || getNewerSchemaVersion() !== undefined) {
         return;
       }
 
@@ -565,10 +615,13 @@ const yjsImpl: YjsImpl = <S>(
        */
       const openTransactionTargets = getOpenTransactionTargets();
       const hasUnappliedInbound = isUpdatePending || openTransactionTargets !== undefined;
-      let unappliedTargets: ReadonlyMap<unknown, ReadonlySet<string>> | undefined = unappliedInboundTargets;
+      let unappliedTargets: ReadonlyMap<unknown, ReadonlySet<string>> | undefined =
+        unappliedInboundTargets?.keysByTarget;
 
-      if (openTransactionTargets !== undefined) {
-        const mergedTargets = new Map<unknown, ReadonlySet<string>>(unappliedInboundTargets);
+      if (unappliedTargets === undefined) {
+        unappliedTargets = openTransactionTargets;
+      } else if (openTransactionTargets !== undefined) {
+        const mergedTargets = new Map<unknown, ReadonlySet<string>>(unappliedTargets);
 
         for (const [type, keys] of openTransactionTargets) {
           const inboundKeys = mergedTargets.get(type);
@@ -598,16 +651,34 @@ const yjsImpl: YjsImpl = <S>(
           isBackfillDeferred = true;
         }
 
-        doc.transact((transaction) => {
-          const dataMap = ensureDataMap();
+        const shouldBackfillAbsentKeys = isReplaceHydration && isHydrated && !hasUnappliedInbound;
+        const existingDataMap = getDataMap();
 
-          patchSharedTypeScoped(dataMap, state, previousState, {
-            ...sharedOptions,
-            backfillAbsentKeys: isReplaceHydration && isHydrated && !hasUnappliedInbound,
-            unappliedInboundTargets: hasUnappliedInbound ? unappliedTargets : undefined,
-          });
-          recordOwnFlush(transaction, dataMap, state);
-        }, api);
+        // Even an empty transaction copies the doc's state vector twice (one
+        // entry per client the doc has ever seen) and runs every doc-level
+        // transaction listener, so do not open one with nothing to write.
+        // Inside a caller's transaction there is none to save, and what the
+        // flush leaves on it (recordOwnFlush) must stay. A missing scoped
+        // child is still created by the first flush.
+        if (
+          doc._transaction !== null ||
+          existingDataMap === undefined ||
+          hasScopedChanges(existingDataMap, state, previousState, {
+            syncedKeys: syncedKeySet,
+            backfillAbsentKeys: shouldBackfillAbsentKeys,
+          })
+        ) {
+          doc.transact((transaction) => {
+            const dataMap = ensureDataMap();
+
+            patchSharedTypeScoped(dataMap, state, previousState, {
+              ...sharedOptions,
+              backfillAbsentKeys: shouldBackfillAbsentKeys,
+              unappliedInboundTargets: hasUnappliedInbound ? unappliedTargets : undefined,
+            });
+            recordOwnFlush(transaction, dataMap, state);
+          }, api);
+        }
 
         // Divergence tripwire: occasionally verify the scoped flush against a
         // full diff and fail loudly on drift (mutate-in-place writes). A doc
@@ -643,8 +714,60 @@ const yjsImpl: YjsImpl = <S>(
       }
     };
 
+    /*
+     * The baseline and state of a flush that threw (say, on a value Yjs cannot
+     * store). yjs keeps what was written before the throw, so the keys after
+     * the failing one never reached the doc, and a scoped diff from a newer
+     * baseline would see them as unchanged and never write them.
+     */
+    let failedFlush: FailedFlush<S> | undefined;
+
+    const flushKeepingBaseline = () => {
+      const baseline = batchPreviousState;
+
+      try {
+        flushOutbound();
+      } catch (error) {
+        failedFlush = baseline === undefined ? undefined : { baseline, "state": api.getState() };
+        throw error;
+      }
+    };
+
+    /**
+     * The baseline for the batch after a failed flush: keys that have not
+     * moved since the failure go back to the failed baseline, so they are
+     * diffed again. A key that has moved was written by an inbound batch, and
+     * keeps the captured value, or it would be written over the remote change.
+     */
+    const takeBatchBaseline = (captured: S): S => {
+      if (failedFlush === undefined) {
+        return captured;
+      }
+
+      const baseline = failedFlush.baseline as Record<string, unknown>;
+      const state = failedFlush.state as Record<string, unknown>;
+      const current = captured as Record<string, unknown>;
+      const merged = new Map(Object.entries(current));
+
+      failedFlush = undefined;
+
+      for (const key of new Set([...Object.keys(baseline), ...Object.keys(state)])) {
+        const isUnmoved =
+          Object.hasOwn(current, key) === Object.hasOwn(state, key) &&
+          Object.is(current[key], state[key]);
+
+        if (isUnmoved && Object.hasOwn(baseline, key)) {
+          merged.set(key, baseline[key]);
+        } else if (isUnmoved) {
+          merged.delete(key);
+        }
+      }
+
+      return Object.fromEntries(merged) as S;
+    };
+
     const scheduleOutbound = (capturedPreviousState: S) => {
-      if (isObsolete) {
+      if (isDetached) {
         return;
       } // Prevent local state from polluting newer CRDT schemas
 
@@ -654,12 +777,12 @@ const yjsImpl: YjsImpl = <S>(
         // Callers schedule BEFORE applying their write: zustand notifies
         // listeners synchronously inside set, so a set() made from a
         // subscriber must not claim the batch with a post-write baseline.
-        batchPreviousState = capturedPreviousState;
+        batchPreviousState = takeBatchBaseline(capturedPreviousState);
         // The guard makes api.yjs.flush() (synchronous drain) safe: a manual
         // flush clears the flag and the stale microtask becomes a no-op.
         queueMicrotask(() => {
           if (isOutboundPending) {
-            flushOutbound();
+            flushKeepingBaseline();
           }
         });
       }
@@ -763,11 +886,21 @@ const yjsImpl: YjsImpl = <S>(
      * scheduling an outbound echo.
      */
     const setInboundState: typeof api.setState = (state, replace) => {
+      const previousState = api.getState();
+
       inboundState = state;
 
       try {
         // eslint-disable-next-line @typescript-eslint/no-unsafe-argument, @typescript-eslint/no-explicit-any
         originalSetState(state as any, replace as any);
+      } catch (error) {
+        // A subscriber threw, but zustand sets the state before it notifies:
+        // the store holds the doc's data, so do not leave whenHydrated()
+        // pending until some later batch succeeds.
+        if (!Object.is(api.getState(), previousState)) {
+          markHydrated();
+        }
+        throw error;
       } finally {
         inboundState = undefined;
       }
@@ -775,14 +908,15 @@ const yjsImpl: YjsImpl = <S>(
 
     const creationDataMap = getDataMap();
 
-    if (!isObsolete && creationDataMap !== undefined && creationDataMap.size > 0) {
+    if (!isObsolete && creationDataMap !== undefined && !isEmptyMap(creationDataMap)) {
       initialState = computeInboundState(
         initialState,
-        readReplicatedJson(creationDataMap),
+        readReplicatedJson(creationDataMap, initialState),
         {
           syncedKeys: syncedKeySet,
           suppressTopLevelDeleteKeys: declaredDefaultKeys,
           jsonElementKeys,
+          isSanitized: true,
         }
       );
       setInboundState(initialState, true);
@@ -805,10 +939,21 @@ const yjsImpl: YjsImpl = <S>(
       markHydrated,
       flush: () => {
         if (isOutboundPending) {
-          flushOutbound();
+          flushKeepingBaseline();
         }
       },
       isObsolete: () => isObsolete,
+      destroy: () => {
+        // Detach even when the flush throws (a value Yjs cannot store), or
+        // the store the caller is discarding would leak after all.
+        try {
+          if (isOutboundPending) {
+            flushOutbound();
+          }
+        } finally {
+          detach();
+        }
+      },
     };
 
     (api as unknown as { yjs: YjsStoreHandle }).yjs = handle;
@@ -860,16 +1005,18 @@ const yjsImpl: YjsImpl = <S>(
     let pendingShallowKeys: Set<string> | undefined;
 
     /**
-     * The JSON of the given top-level keys of the data map, for a
-     * key-scoped patch (only those keys are serialized). A key the map lacks
-     * is left out, so the patch deletes it from state (unless merge-defaults
-     * retains it).
+     * JSON of the given top-level keys as the doc holds them now, for a
+     * key-scoped patch: only those keys are read, and only what differs from
+     * `state` is serialized (see readReplicatedJson; pass `isSanitized`). A key
+     * the map lacks is left out, so the patch deletes it from state (unless
+     * merge-defaults retains it).
      */
     const readKeysJson = (
       dataMap: yjs.Map<unknown> | undefined,
-      keys: ReadonlySet<string>
+      keys: ReadonlySet<string>,
+      state: unknown
     ): Record<string, unknown> =>
-      { return dataMap === undefined ? {} : pickMapJson(dataMap, keys) };
+      { return dataMap === undefined ? {} : readInboundJson(dataMap, state, { "syncedKeys": keys, jsonElementKeys }) };
 
     /** Applies the doc changes of the current inbound batch to state. */
     const applyInboundBatch = () => {
@@ -891,7 +1038,8 @@ const yjsImpl: YjsImpl = <S>(
 
       // A later transaction in this batch may have fired the poison pill: the
       // doc now holds newer-schema data the legacy store must never absorb.
-      if (isObsolete) {
+      // Or the store was destroyed while the batch was queued.
+      if (isDetached) {
         pendingInboundKeys = undefined;
         hasPendingInboundFull = false;
 
@@ -953,7 +1101,8 @@ const yjsImpl: YjsImpl = <S>(
             // Patched on top of the branches, so the batch is one setState.
             const nextState = shallowAffectedKeys.size === 0
               ? branchState
-              : computeInboundState(branchState, readKeysJson(dataMap, shallowAffectedKeys), {
+              : computeInboundState(branchState, readKeysJson(dataMap, shallowAffectedKeys, branchState), {
+                isSanitized: true,
                 syncedKeys: shallowAffectedKeys,
                 suppressTopLevelDeleteKeys: declaredDefaultKeys,
                 jsonElementKeys,
@@ -968,7 +1117,8 @@ const yjsImpl: YjsImpl = <S>(
           }
         }
 
-        patchStore(storeForPatch, readKeysJson(dataMap, affectedKeys), {
+        patchStore(storeForPatch, readKeysJson(dataMap, affectedKeys, storeForPatch.getState()), {
+          isSanitized: true,
           syncedKeys: affectedKeys,
           suppressTopLevelDeleteKeys: declaredDefaultKeys,
           jsonElementKeys,
@@ -983,11 +1133,12 @@ const yjsImpl: YjsImpl = <S>(
 
       patchStore(
         storeForPatch,
-        dataMap === undefined ? {} : readReplicatedJson(dataMap),
+        dataMap === undefined ? {} : readReplicatedJson(dataMap, storeForPatch.getState()),
         {
           syncedKeys: syncedKeySet,
           suppressTopLevelDeleteKeys: declaredDefaultKeys,
           jsonElementKeys,
+          isSanitized: true,
         }
       );
       markHydrated(); // hydration source (b): first applied inbound batch
@@ -1007,7 +1158,7 @@ const yjsImpl: YjsImpl = <S>(
        */
       try {
         if (isOutboundPending) {
-          flushOutbound();
+          flushKeepingBaseline();
         }
       } finally {
         applyInboundBatch();
@@ -1015,40 +1166,19 @@ const yjsImpl: YjsImpl = <S>(
     };
 
     /**
-     * The root-relative path of an event's target. Each filter below reads
-     * it once per event instead of `event.path`, which Yjs recomputes on
-     * every read at O(index) per array ancestor (see
-     * getEventPathWithoutIndices). Array positions hold a placeholder, since
-     * every reader cuts the path at its first array index anyway, except
-     * where a position is read as a key: the top-level key and, below this
-     * store's scope key, the store key. Only a degenerate doc has an array
-     * there (a scope key holding a Y.Array, say), and it takes `event.path`
-     * for the real index.
+     * The root-relative path of an event's target, shared by every store on
+     * the root map (see getInboundEvents) instead of `event.path`, which Yjs
+     * recomputes on every read at O(index) per array ancestor. Array
+     * positions hold a placeholder, since every reader cuts the path at its
+     * first array index anyway, except where a position is read as a key:
+     * below this store's scope key, the store key. Only a degenerate doc has
+     * an array there (a scope key holding a Y.Array), and it takes
+     * `event.path` for the real index.
      */
-    const getEventPath = (event: yjs.YEvent<yjs.AbstractType<unknown>>): InboundPath => {
-      const path = getEventPathWithoutIndices(event);
-      const keySegments = scopeKey !== undefined && path[0] === scopeKey ? 2 : 1;
-      const firstIndex = path.indexOf(UNCOUNTED_ARRAY_INDEX);
-
-      return firstIndex === -1 || firstIndex >= keySegments ? path : event.path;
-    };
-
-    /**
-     *
-     * Scope relevance filter: without scoping every event is relevant; with
-     * scoping only transactions touching scope.key reach the store (deep
-     * events carry the key in path[0]; root-map events name it in
-     * changes.keys). Sibling entries never trigger inbound patches.
-     */
-    const touchesScope = (events: yjs.YEvent<yjs.AbstractType<unknown>>[]): boolean =>
-      { return scopeKey === undefined ||
-      events.some((event) => {
-        const path = getEventPath(event);
-
-        return path.length > 0
-          ? String(path[0]) === scopeKey
-          : event.changes.keys.has(scopeKey);
-      }) };
+    const getEventPath = ({ event, path }: InboundEvent): InboundPath =>
+      { return scopeKey !== undefined && path[0] === scopeKey && path[1] === UNCOUNTED_ARRAY_INDEX
+        ? event.path
+        : path };
 
     /**
      *
@@ -1059,7 +1189,7 @@ const yjsImpl: YjsImpl = <S>(
      * narrowed (the scoped child was replaced or removed after the flush).
      */
     const getForeignKeys = (
-      events: yjs.YEvent<yjs.AbstractType<unknown>>[],
+      events: readonly InboundEvent[],
       ownFlush: OwnFlush
     ): Set<string> | undefined => {
       const { dataMap, state } = ownFlush;
@@ -1070,8 +1200,9 @@ const yjsImpl: YjsImpl = <S>(
 
       const changedKeys = new Set<string>();
 
-      for (const event of events) {
-        const path = getEventPath(event);
+      for (const inbound of events) {
+        const { event } = inbound;
+        const path = getEventPath(inbound);
 
         if (scopeKey !== undefined && path.length === 0) {
           // The scoped child itself was placed in this transaction. Yjs raises
@@ -1079,7 +1210,7 @@ const yjsImpl: YjsImpl = <S>(
           // key it has held is a candidate: `_map` also keeps a key set and
           // deleted again (say, the flush created it and the caller deleted
           // it), which keys() leaves out.
-          if (event.changes.keys.has(scopeKey)) {
+          if (event.keys.has(scopeKey)) {
             for (const key of dataMap._map.keys()) {
               changedKeys.add(key);
             }
@@ -1090,7 +1221,7 @@ const yjsImpl: YjsImpl = <S>(
           if (storePath.length > 0) {
             changedKeys.add(String(storePath[0]));
           } else {
-            // keysChanged, not changes.keys: the latter leaves out a key that
+            // keysChanged, not keys: the latter leaves out a key that
             // did not exist before the transaction and was set and deleted
             // inside it, such as one the flush created and the caller deleted.
             for (const key of (event as yjs.YMapEvent<unknown>).keysChanged as Set<string>) {
@@ -1107,16 +1238,22 @@ const yjsImpl: YjsImpl = <S>(
        * (toJsonElement: an array's holes and undefined elements as null, no
        * functions), not with state[key] itself: a state array holding a
        * hole compares unequal to the null stored for it, which would take
-       * the store's own write for the caller's.
+       * the store's own write for the caller's. That form is a deep copy,
+       * so compare with state[key] first: equal to it is also equal to its
+       * stored form, and most keys here are the store's own unchanged write.
        */
       for (const key of changedKeys) {
         const value = dataMap.get(key);
-        const isFlushed = dataMap.has(key)
-          ? Object.hasOwn(state, key) && isDeepEqualForDiff(
-            value instanceof yjs.AbstractType ? value.toJSON() : value,
-            toJsonElement(state[key])
-          )
-          : !Object.hasOwn(state, key);
+        let isFlushed = !Object.hasOwn(state, key);
+
+        if (dataMap.has(key)) {
+          const json: unknown = !isFlushed && value instanceof yjs.AbstractType ? value.toJSON() : value;
+
+          isFlushed = !isFlushed && (
+            isDeepEqualForDiff(json, state[key]) ||
+            isDeepEqualForDiff(json, toJsonElement(state[key]))
+          );
+        }
 
         if (!isFlushed) {
           foreignKeys.add(key);
@@ -1126,22 +1263,33 @@ const yjsImpl: YjsImpl = <S>(
       return foreignKeys;
     };
 
-    rootMap.observeDeep((events: yjs.YEvent<yjs.AbstractType<unknown>>[], transaction) => {
-      if (isObsolete) {
+    const onRootEvents = (
+      events: yjs.YEvent<yjs.AbstractType<unknown>>[],
+      transaction: yjs.Transaction
+    ): void => {
+      // Yjs finishes the listener array it is iterating, so a store detached
+      // by an earlier listener of this transaction is still called once.
+      if (isDetached) {
         return;
-      } // Permanently disabled
+      }
 
       // 1. Poison Pill Check.
       const incomingVersion = getNewerSchemaVersion();
 
       if (incomingVersion !== undefined) {
         isObsolete = true;
+        detach();
         onObsolete?.(incomingVersion);
 
         return;
       }
 
-      if (!touchesScope(events)) {
+      // Scope relevance filter: without scoping every event is relevant; with
+      // scoping only transactions touching scope.key reach the store. Sibling
+      // entries never trigger inbound patches.
+      const scopeEvents = scopeKey === undefined ? undefined : getScopeEvents(events, scopeKey);
+
+      if (scopeEvents?.length === 0) {
         return;
       }
 
@@ -1149,7 +1297,7 @@ const yjsImpl: YjsImpl = <S>(
       // origin, so the origin checks below would take it for a remote write.
       // Narrow such a batch to the caller's writes; none means a local echo.
       const ownFlush = transaction.meta.get(api) as OwnFlush | undefined;
-      const foreignKeys = ownFlush === undefined ? undefined : getForeignKeys(events, ownFlush);
+      const foreignKeys = ownFlush === undefined ? undefined : getForeignKeys(scopeEvents ?? getInboundEvents(events), ownFlush);
 
       if (foreignKeys?.size === 0) {
         return;
@@ -1159,6 +1307,11 @@ const yjsImpl: YjsImpl = <S>(
       if (!isLoaded && transaction.origin !== api) {
         isLoaded = true;
         onLoaded?.();
+
+        // onLoaded may destroy the store: collect nothing for it.
+        if (hasDetached()) {
+          return;
+        }
       }
 
       // 3. Local Echo Suppression.
@@ -1229,14 +1382,15 @@ const yjsImpl: YjsImpl = <S>(
          * deleted) makes that key shallow: the key-scoped patch reconciles
          * that whole key and applies the merge-defaults delete suppression.
          */
-        for (const event of events) {
-          const eventPath = getEventPath(event);
+        for (const inbound of scopeEvents ?? getInboundEvents(events)) {
+          const { event } = inbound;
+          const eventPath = getEventPath(inbound);
 
           if (scopeKey === undefined) {
             if (eventPath.length > 0) {
               collectBranchEvent(event, eventPath);
             } else {
-              for (const key of event.changes.keys.keys()) {
+              for (const key of event.keys.keys()) {
                 keys.add(key);
                 shallowKeys.add(key);
               }
@@ -1244,12 +1398,12 @@ const yjsImpl: YjsImpl = <S>(
           } else if (eventPath.length === 0) {
             // The scoped child itself was inserted/replaced/deleted on the root
             // map: fall back to a full inbound patch for this batch.
-            if (event.changes.keys.has(scopeKey)) {
+            if (event.keys.has(scopeKey)) {
               hasPendingInboundFull = true;
             }
           } else if (String(eventPath[0]) === scopeKey) {
             if (eventPath.length === 1) {
-              for (const key of event.changes.keys.keys()) {
+              for (const key of event.keys.keys()) {
                 keys.add(key);
                 shallowKeys.add(key);
               }
@@ -1262,17 +1416,16 @@ const yjsImpl: YjsImpl = <S>(
 
       // Until processBatch applies this transaction, a flush must not undo
       // it: record what it changed (see patchSharedTypeScoped).
-      unappliedInboundTargets = unappliedInboundTargets ?? new Map();
+      unappliedInboundTargets = unappliedInboundTargets ?? createUnappliedTargets();
 
-      for (const event of events) {
-        const changedKeys = unappliedInboundTargets.get(event.target) ?? new Set<string>();
-
-        if (event.target instanceof yjs.Map) {
-          for (const key of (event as yjs.YMapEvent<unknown>).keysChanged as Set<string>) {
-            changedKeys.add(key);
-          }
+      if (scopeEvents === undefined) {
+        for (const event of events) {
+          recordUnappliedEvent(unappliedInboundTargets, event);
         }
-        unappliedInboundTargets.set(event.target, changedKeys);
+      } else {
+        for (const { event } of scopeEvents) {
+          recordUnappliedEvent(unappliedInboundTargets, event);
+        }
       }
 
       // 4. Microtask Coalescing.
@@ -1281,7 +1434,37 @@ const yjsImpl: YjsImpl = <S>(
         isUpdatePending = true;
         queueMicrotask(processBatch);
       }
-    });
+    };
+
+    /**
+     * Turns sync off for good and drops everything held only for it. The
+     * doc's listener is what keeps the store (its state and subscribers)
+     * reachable, and it costs every later transaction a call. The flush and
+     * batch microtasks already queued find nothing pending.
+     */
+    detach = () => {
+      if (isDetached) {
+        return;
+      }
+
+      isDetached = true;
+      rootMap.unobserveDeep(onRootEvents);
+
+      isOutboundPending = false;
+      isBackfillDeferred = false;
+      batchPreviousState = undefined;
+      unappliedInboundTargets = undefined;
+      pendingInboundKeys = undefined;
+      hasPendingInboundFull = false;
+      pendingInboundPaths = undefined;
+      pendingInboundKeyPaths = undefined;
+      pendingShallowKeys = undefined;
+    };
+
+    // A store obsolete at creation never syncs, so it never listens.
+    if (!isDetached) {
+      rootMap.observeDeep(onRootEvents);
+    }
 
     // Return the initial state to create or the next middleware.
     return initialState;
