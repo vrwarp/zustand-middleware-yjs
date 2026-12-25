@@ -998,9 +998,7 @@ export const patchSharedTypeScoped = (
   const newRecord: Record<string, unknown> = isPlainRecord(newState) ? newState : {};
   const options: ScopedKeyOptions = { atomicKeys, disableYText, yTextKeys, jsonElementKeys, unappliedInboundTargets };
 
-  const keys = new Set<string>([...Object.keys(prevRecord), ...Object.keys(newRecord)]);
-
-  for (const key of keys) {
+  for (const key of unionOfKeys(prevRecord, newRecord)) {
     if (isDangerousKey(key)) {
       continue;
     }
@@ -1031,6 +1029,31 @@ export const patchSharedTypeScoped = (
 
     scopedPatchKey(sharedType, key, prevRecord, newRecord, options);
   }
+};
+
+/**
+ * The own enumerable keys of `prev`, then those only `next` has: the order
+ * of a Set union, which decides the order of the doc writes.
+ *
+ * This runs at every level a scoped flush descends, on every write, usually
+ * to find one changed key. So there is no Set and no concatenated copy: the
+ * key list of `prev` is extended in place, and an immutable update keeps key
+ * order, so most keys of `next` match by position without a lookup.
+ */
+const unionOfKeys = (prev: Record<string, unknown>, next: Record<string, unknown>): string[] => {
+  const keys = Object.keys(prev);
+  const prevLength = keys.length;
+  let position = 0;
+
+  for (const key of Object.keys(next)) {
+    if (position < prevLength && keys[position] === key) {
+      position = position + 1;
+    } else if (!Object.prototype.propertyIsEnumerable.call(prev, key)) {
+      keys.push(key);
+    }
+  }
+
+  return keys;
 };
 
 /**
@@ -1140,9 +1163,7 @@ const scopedPatchKey = (
     isPlainRecord(nextValue) &&
     existing instanceof yjs.Map
   ) {
-    const childKeys = new Set<string>([...Object.keys(prevValue), ...Object.keys(nextValue)]);
-
-    for (const childKey of childKeys) {
+    for (const childKey of unionOfKeys(prevValue, nextValue)) {
       if (isDangerousKey(childKey)) {
         continue;
       }
@@ -1150,6 +1171,11 @@ const scopedPatchKey = (
       const prevChild = getOwnValue(prevValue, childKey);
       const nextChild = getOwnValue(nextValue, childKey);
 
+      // Nearly every sibling of an edited key ends here. A defined value on
+      // both sides also proves presence on both, so nothing else to look up.
+      if (prevChild !== undefined && Object.is(prevChild, nextChild)) {
+        continue;
+      }
       if (prevChild instanceof Function || nextChild instanceof Function) {
         continue;
       }
