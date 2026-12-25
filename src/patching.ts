@@ -345,9 +345,9 @@ const coalesceRunChanges = (changes: Change[], isMergingInserts: boolean): Chang
       previous?.[0] === changeType.delete &&
       property === previous[1]
     ) {
-      previous[2] = (previous[2] as number) + 1;
+      previous[2] = (previous[2] as number) + deleteRunLength(value);
     } else if (type === changeType.delete) {
-      coalesced.push([type, property, 1]);
+      coalesced.push([type, property, deleteRunLength(value)]);
     } else {
       coalesced.push([type, property, value]);
     }
@@ -914,12 +914,13 @@ export const patchSharedType = (
    * Nested string pairs are deferred, not diffed: the applier writes a
    * primitive string whole and diffs a Y.Text child in that child's own
    * patchSharedType call, so a text diff here would only be thrown away.
-   * A top-level string pair (this call patching a Y.Text) is still diffed.
+   * A top-level string pair (this call patching a Y.Text) is still diffed,
+   * straight into the runs the applier writes.
    */
   const changes = getChanges(
     a as string | unknown[] | Record<string, unknown>,
     b as string | unknown[] | Record<string, unknown>,
-    { "nestedStrings": "defer" }
+    { "nestedStrings": "defer", "textRuns": true }
   );
 
   /*

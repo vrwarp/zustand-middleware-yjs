@@ -56,27 +56,83 @@ const hasCommonSubsequence = (a: string, b: string): boolean => {
 };
 
 /**
- * An adaptation of Wu et al. O(NP) text diff over code points. Emitted
- * indices are UTF-16 offsets (what Y.Text and String#slice index by), so a
- * surrogate pair is inserted whole and deleted as two single-unit deletes at
- * one index — never split, which Y.Text would turn into two U+FFFD.
+ * How many diagonal steps one run of the O(NP) core may take. The cost is
+ * quadratic in the edit distance, so a whole-text rewrite is unbounded
+ * without it: a 4k-char one took ~0.5 s and ~600 MB of heap, only to
+ * describe the new text as thousands of one-character edits, each a Yjs
+ * item the doc keeps forever. Edits up to ~1,000 scattered characters stay
+ * under it (about 10 ms and 12 MB at the limit).
+ */
+const MAX_TEXT_DIFF_STEPS = 1_000_000;
+
+/**
+ * Appends an insert to a text change list. In runs mode it extends the last
+ * change when it continues that insert, as coalesceTextChanges would.
+ */
+const pushTextInsert = (changes: Change[], index: number, text: string, isRuns: boolean): void => {
+  const last = isRuns ? changes.at(-1) : undefined;
+
+  if (last?.[0] === changeType.insert && (last[1] as number) + (last[2] as string).length === index) {
+    last[2] = (last[2] as string) + text;
+  } else {
+    changes.push([changeType.insert, index, text]);
+  }
+};
+
+/**
+ * Appends `count` deletes at one index to a text change list: one change that
+ * carries the count in runs mode, else one change per UTF-16 unit.
+ */
+const pushTextDelete = (changes: Change[], index: number, count: number, isRuns: boolean): void => {
+  if (!isRuns) {
+    for (let unit = 0; unit < count; unit = unit + 1) {
+      changes.push([changeType.delete, index, undefined]);
+    }
+
+    return;
+  }
+
+  const last = changes.at(-1);
+
+  if (last?.[0] === changeType.delete && last[1] === index) {
+    last[2] = (last[2] as number) + count;
+  } else {
+    changes.push([changeType.delete, index, count]);
+  }
+};
+
+/**
+ * An adaptation of Wu et al. O(NP) text diff over code points, or over any
+ * coarser tokens. Emitted indices are UTF-16 offsets (what Y.Text and
+ * String#slice index by), so a surrogate pair is inserted whole and deleted
+ * as two single-unit deletes at one index — never split, which Y.Text would
+ * turn into two U+FFFD.
+ *
+ * Returns undefined when it would take more than MAX_TEXT_DIFF_STEPS.
  */
 const diffTextInternal = (
   a: string[],
   b: string[],
-  isReversed: boolean
-): Change[] => {
+  isReversed: boolean,
+  isRuns: boolean
+): Change[] | undefined => {
   const m = a.length;
   const n = b.length;
-  const offset = m;
+  // One slot of padding on each side: the outermost diagonals read a
+  // neighbour that no step has reached.
+  const offset = m + 1;
   const delta = n - m;
-  const size = m + n + 1;
+  const size = m + n + 3;
 
-  const frontierPoints = Array.from({ length: size }, () => -1);
-  const path = Array.from({ length: size }, () => -1);
+  const frontierPoints = new Int32Array(size).fill(-1);
+  const path = new Int32Array(size).fill(-1);
 
-  interface InlineInterface { x: number; y: number; k: number }
-  const pathPositions: InlineInterface[] = [];
+  /*
+   * One [x, y, previous point] triple per step, flat in a typed array: an
+   * object per step was the bulk of the differ's memory (~5x this).
+   */
+  let points = new Int32Array(3 * 256);
+  let pointCount = 0;
 
   const snake = (snakeK: number, snakeP: number, snakeQ: number): number => {
     let innerY = Math.max(snakeP, snakeQ);
@@ -87,14 +143,20 @@ const diffTextInternal = (
       innerY = innerY + 1;
     }
 
-    const pathIdx = pathPositions.length;
+    const base = pointCount * 3;
 
-    path[snakeK + offset] = pathIdx;
-    pathPositions[pathIdx] = {
-      k: snakeP > snakeQ ? path[snakeK + offset - 1] : path[snakeK + offset + 1],
-      x: innerX,
-      y: innerY,
-    };
+    if (base === points.length) {
+      const grown = new Int32Array(points.length * 2);
+
+      grown.set(points);
+      points = grown;
+    }
+
+    points[base] = innerX;
+    points[base + 1] = innerY;
+    points[base + 2] = snakeP > snakeQ ? path[snakeK + offset - 1] : path[snakeK + offset + 1];
+    path[snakeK + offset] = pointCount;
+    pointCount = pointCount + 1;
 
     return innerY;
   };
@@ -102,6 +164,10 @@ const diffTextInternal = (
   let loopP = -1;
 
   do {
+    if (pointCount > MAX_TEXT_DIFF_STEPS) {
+      return undefined;
+    }
+
     loopP = loopP + 1;
     for (let k = -loopP; k < delta; k = k + 1) {
       frontierPoints[k + offset] = snake(
@@ -124,16 +190,11 @@ const diffTextInternal = (
     );
   } while (frontierPoints[delta + offset] !== n);
 
-  let traceK = path[delta + offset];
+  // The points on the edit path, last one first.
+  const editPath: number[] = [];
 
-  interface EditPoint { x: number; y: number }
-  const editPath: EditPoint[] = [];
-
-  while (traceK !== -1) {
-    const pos = pathPositions[traceK] as { x: number; y: number; k: number };
-
-    editPath.push({ x: pos.x, y: pos.y });
-    traceK = pos.k;
+  for (let point = path[delta + offset]; point !== -1; point = points[point * 3 + 2]) {
+    editPath.push(point);
   }
 
   const changeList: Change[] = [];
@@ -142,28 +203,27 @@ const diffTextInternal = (
   let curIndex = 0;
 
   const insertChar = (char: string): void => {
-    changeList.push([changeType.insert, curIndex, char]);
+    pushTextInsert(changeList, curIndex, char, isRuns);
     curIndex = curIndex + char.length;
   };
 
   const deleteChar = (char: string): void => {
-    for (let unit = 0; unit < char.length; unit = unit + 1) {
-      changeList.push([changeType.delete, curIndex, undefined]);
-    }
+    pushTextDelete(changeList, curIndex, char.length, isRuns);
   };
 
   for (let i = editPath.length - 1; i >= 0; i = i - 1) {
-    const point = editPath[i] as { x: number; y: number };
+    const pointX = points[editPath[i] * 3];
+    const pointY = points[editPath[i] * 3 + 1];
 
-    while (curX <= point.x || curY <= point.y) {
-      if (point.y - point.x > curY - curX) {
+    while (curX <= pointX || curY <= pointY) {
+      if (pointY - pointX > curY - curX) {
         if (isReversed) {
           deleteChar(b[curY - 1]);
         } else {
           insertChar(b[curY - 1]);
         }
         curY = curY + 1;
-      } else if (point.y - point.x < curY - curX) {
+      } else if (pointY - pointX < curY - curX) {
         if (isReversed) {
           insertChar(a[curX - 1]);
         } else {
@@ -184,30 +244,61 @@ const diffTextInternal = (
   return changeList;
 };
 
-const getChangesTextInner = (a: string, b: string): Change[] => {
-  if (!hasCommonSubsequence(a, b)) {
-    const deletes = Array.from({ length: a.length }, (): Change => [changeType.delete, 0, undefined]);
-    const inserts: Change[] = [];
-    let index = 0;
+/** The change list that deletes all of `a`, then inserts all of `b`. */
+const replaceText = (a: string, b: string, isRuns: boolean): Change[] => {
+  const changes: Change[] = [];
 
-    for (const char of b) {
-      inserts.push([changeType.insert, index, char]);
-      index = index + char.length;
-    }
+  if (a !== "") {
+    pushTextDelete(changes, 0, a.length, isRuns);
+  }
+  if (b === "") {
+    return changes;
+  }
+  if (isRuns) {
+    changes.push([changeType.insert, 0, b]);
 
-    return [...deletes, ...inserts];
+    return changes;
   }
 
-  const aChars = toCodePoints(a);
-  const bChars = toCodePoints(b);
-  const isReverse = aChars.length >= bChars.length;
+  let index = 0;
 
-  return isReverse
-    ? diffTextInternal(bChars, aChars, isReverse)
-    : diffTextInternal(aChars, bChars, isReverse);
+  for (const char of b) {
+    changes.push([changeType.insert, index, char]);
+    index = index + char.length;
+  }
+
+  return changes;
 };
 
-const getChangesText = (a: string, b: string): Change[] => {
+/** Diffs two texts split into the given tokens (see diffTextInternal). */
+const diffTokens = (aTokens: string[], bTokens: string[], isRuns: boolean): Change[] | undefined => {
+  const isReverse = aTokens.length >= bTokens.length;
+
+  return isReverse
+    ? diffTextInternal(bTokens, aTokens, isReverse, isRuns)
+    : diffTextInternal(aTokens, bTokens, isReverse, isRuns);
+};
+
+/** Words with the whitespace after them: concatenated, they are the text. */
+const toWords = (text: string): string[] => text.match(/\S+\s*|\s+/gu) ?? [];
+
+const getChangesTextInner = (a: string, b: string, isRuns: boolean): Change[] => {
+  // A pure insertion or deletion needs neither the alphabet nor the core.
+  if (a === "" || b === "" || !hasCommonSubsequence(a, b)) {
+    return replaceText(a, b, isRuns);
+  }
+
+  /*
+   * An edit too large to describe per character is described per word, which
+   * still leaves untouched passages (and a peer's concurrent edits in them)
+   * alone, and a rewrite too large even for that replaces the window.
+   */
+  return diffTokens(toCodePoints(a), toCodePoints(b), isRuns) ??
+    diffTokens(toWords(a), toWords(b), isRuns) ??
+    replaceText(a, b, isRuns);
+};
+
+const getChangesText = (a: string, b: string, isRuns: boolean): Change[] => {
   if (a === b) {
     return [];
   }
@@ -222,7 +313,7 @@ const getChangesText = (a: string, b: string): Change[] => {
   const maxPrefix = Math.min(a.length, b.length);
   let prefix = 0;
 
-  while (prefix < maxPrefix && a[prefix] === b[prefix]) {
+  while (prefix < maxPrefix && a.charCodeAt(prefix) === b.charCodeAt(prefix)) {
     prefix = prefix + 1;
   }
 
@@ -237,7 +328,7 @@ const getChangesText = (a: string, b: string): Change[] => {
 
   while (
     suffix < maxSuffix &&
-    a[a.length - 1 - suffix] === b[b.length - 1 - suffix]
+    a.charCodeAt(a.length - 1 - suffix) === b.charCodeAt(b.length - 1 - suffix)
   ) {
     suffix = suffix + 1;
   }
@@ -248,7 +339,8 @@ const getChangesText = (a: string, b: string): Change[] => {
 
   const changes = getChangesTextInner(
     a.slice(prefix, a.length - suffix),
-    b.slice(prefix, b.length - suffix)
+    b.slice(prefix, b.length - suffix),
+    isRuns
   );
 
   if (prefix === 0) {
@@ -876,6 +968,14 @@ export interface GetChangesOptions {
    * (see NestedStringMode). Defaults to `"diff"`.
    */
   nestedStrings?: NestedStringMode;
+
+  /**
+   * Internal: describe a TOP-LEVEL string pair as runs, `[insert, i, "abc"]`
+   * and `[delete, i, count]`, instead of one change per character. Pasting
+   * or clearing a long text otherwise allocates a tuple per character that
+   * the Y.Text applier merges back into the same runs. Default false.
+   */
+  textRuns?: boolean;
 }
 
 /**
@@ -889,10 +989,10 @@ export interface GetChangesOptions {
 export const getChanges = (
   a: Diffable,
   b: Diffable,
-  { previousA, nestedStrings = "diff" }: GetChangesOptions = {}
+  { previousA, nestedStrings = "diff", textRuns = false }: GetChangesOptions = {}
 ): Change[] => {
   if (typeof a === "string" && typeof b === "string") {
-    return getChangesText(a, b);
+    return getChangesText(a, b, textRuns);
   }
   if (Array.isArray(a) && Array.isArray(b)) {
     /*
