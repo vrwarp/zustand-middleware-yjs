@@ -886,11 +886,21 @@ const yjsImpl: YjsImpl = <S>(
      * scheduling an outbound echo.
      */
     const setInboundState: typeof api.setState = (state, replace) => {
+      const previousState = api.getState();
+
       inboundState = state;
 
       try {
         // eslint-disable-next-line @typescript-eslint/no-unsafe-argument, @typescript-eslint/no-explicit-any
         originalSetState(state as any, replace as any);
+      } catch (error) {
+        // A subscriber threw, but zustand sets the state before it notifies:
+        // the store holds the doc's data, so do not leave whenHydrated()
+        // pending until some later batch succeeds.
+        if (!Object.is(api.getState(), previousState)) {
+          markHydrated();
+        }
+        throw error;
       } finally {
         inboundState = undefined;
       }
