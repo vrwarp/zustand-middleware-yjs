@@ -66,6 +66,14 @@ const hasCommonSubsequence = (a: string, b: string): boolean => {
 const MAX_TEXT_DIFF_STEPS = 1_000_000;
 
 /**
+ * Every pass of the differ also visits one diagonal per character the lengths
+ * differ by, however small the edits are. This many passes over those do not
+ * count against the budget: otherwise a few edited characters next to a large
+ * paste would exhaust it, and the untouched text between them be rewritten.
+ */
+const FREE_LENGTH_PASSES = 16;
+
+/**
  * Appends an insert to a text change list. In runs mode it extends the last
  * change when it continues that insert, as coalesceTextChanges would.
  */
@@ -108,7 +116,8 @@ const pushTextDelete = (changes: Change[], index: number, count: number, isRuns:
  * as two single-unit deletes at one index — never split, which Y.Text would
  * turn into two U+FFFD.
  *
- * Returns undefined when it would take more than MAX_TEXT_DIFF_STEPS.
+ * Returns undefined when it would take more than MAX_TEXT_DIFF_STEPS (plus
+ * the FREE_LENGTH_PASSES).
  */
 const diffTextInternal = (
   a: string[],
@@ -123,6 +132,7 @@ const diffTextInternal = (
   const offset = m + 1;
   const delta = n - m;
   const size = m + n + 3;
+  const maxPoints = MAX_TEXT_DIFF_STEPS + FREE_LENGTH_PASSES * delta;
 
   const frontierPoints = new Int32Array(size).fill(-1);
   const path = new Int32Array(size).fill(-1);
@@ -164,7 +174,7 @@ const diffTextInternal = (
   let loopP = -1;
 
   do {
-    if (pointCount > MAX_TEXT_DIFF_STEPS) {
+    if (pointCount > maxPoints) {
       return undefined;
     }
 

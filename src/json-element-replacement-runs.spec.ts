@@ -207,7 +207,7 @@ describe("replaced array elements are applied as runs", () => {
   const states = fc.array(fc.array(element, { "maxLength": 15 }), { "minLength": 1, "maxLength": 5 });
 
   it.each([["JSON elements", true], ["mapped elements", false]])(
-    "%s: byte-identical to element-wise application (property)",
+    "%s: writes what element-wise application writes (property)",
     (unusedLabel, isJson) => {
       const patchOptions = isJson ? options : { "disableYText": true };
 
@@ -227,7 +227,18 @@ describe("replaced array elements are applied as runs", () => {
           reference.doc.transact(() => { applyElementWise(reference.list, next, isJson); });
 
           expect(runs.list.toJSON()).toEqual(next);
-          expect(yjs.encodeStateAsUpdate(runs.doc)).toEqual(yjs.encodeStateAsUpdate(reference.doc));
+          if (isJson) {
+            /*
+             * Rewritten primitives of a jsonElementKeys array are inserted
+             * before the old ones are deleted, so their tombstones merge (see
+             * json-element-tombstones.spec.ts). That order differs from the
+             * reference's, and so do the bytes; the amount written may not.
+             */
+            expect(yjs.getState(runs.doc.store, runs.doc.clientID))
+              .toBe(yjs.getState(reference.doc.store, reference.doc.clientID));
+          } else {
+            expect(yjs.encodeStateAsUpdate(runs.doc)).toEqual(yjs.encodeStateAsUpdate(reference.doc));
+          }
         }
       }), { "numRuns": 300 });
     }

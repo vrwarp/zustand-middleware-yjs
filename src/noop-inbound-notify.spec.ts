@@ -405,6 +405,10 @@ describe("patchStore reads the store state uncloned", () => {
     object: fc.dictionary(key, tie("json"), { maxKeys: 4 }),
   })).json;
   const state = fc.dictionary(key, jsonValue, { maxKeys: 4 });
+  // The generated dictionaries may have a null prototype. A doc stores no
+  // prototype, so that alone is no difference (isDeepStrictEqual says it is).
+  const toPlain = (value: unknown): unknown =>
+    value === undefined ? value : JSON.parse(JSON.stringify(value));
 
   it("never writes to the state it patches, and publishes every change", () => {
     fc.assert(
@@ -436,7 +440,7 @@ describe("patchStore reads the store state uncloned", () => {
           // Identity is kept exactly when no replicated key differed.
           const isUnchanged = replicated.every((name) =>
             Object.hasOwn(current, name) === Object.hasOwn(target, name) &&
-            isDeepStrictEqual(current[name], target[name]));
+            isDeepStrictEqual(toPlain(current[name]), toPlain(target[name])));
 
           expect(Object.is(next, current)).toBe(isUnchanged);
         },

@@ -138,6 +138,22 @@ describe("text diff budget", () => {
     expect(insertedLength).toBeLessThan(edited.join(" ").length / 2);
   });
 
+  it("does not charge the length of a paste to the edits next to it", () => {
+    // No whitespace, so there are no words to fall back to: over budget, the
+    // untouched middle would be deleted and written again.
+    const untouched = "0123456789".repeat(200);
+    const text = makeText(`XXXXXX${untouched}`);
+    const peer = new yjs.Doc();
+
+    yjs.applyUpdate(peer, yjs.encodeStateAsUpdate(text.doc as yjs.Doc));
+    peer.getText("text").insert(1_006, "[peer]");
+    patchSharedType(text, `YYYYYY${untouched}${"z".repeat(170_000)}`);
+    yjs.applyUpdate(text.doc as yjs.Doc, yjs.encodeStateAsUpdate(peer));
+
+    expect(text.toString().indexOf("[peer]")).toBe(1_006);
+    expect(text.toString()).toHaveLength(6 + 2_000 + 6 + 170_000);
+  });
+
   it("keeps surrogate pairs whole when it falls back to words", () => {
     const before = makeWords(4_000, 4).replaceAll("a", "😀");
     const after = makeWords(4_000, 5).replaceAll("a", "😁");
