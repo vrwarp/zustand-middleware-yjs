@@ -283,6 +283,12 @@ type YjsImpl = <T>(
   options?: YjsOptions
 ) => StateCreator<T>;
 
+/** What an outbound flush that threw was diffing, until the next batch. */
+interface FailedFlush<S> {
+  baseline: S;
+  state: S;
+}
+
 /**
  * Whether a Y.Map holds no key. `Y.Map#size` builds an array of every entry
  * to count them; this stops at the first one.
@@ -707,6 +713,58 @@ const yjsImpl: YjsImpl = <S>(
       }
     };
 
+    /*
+     * The baseline and state of a flush that threw (say, on a value Yjs cannot
+     * store). yjs keeps what was written before the throw, so the keys after
+     * the failing one never reached the doc, and a scoped diff from a newer
+     * baseline would see them as unchanged and never write them.
+     */
+    let failedFlush: FailedFlush<S> | undefined;
+
+    const flushKeepingBaseline = () => {
+      const baseline = batchPreviousState;
+
+      try {
+        flushOutbound();
+      } catch (error) {
+        failedFlush = baseline === undefined ? undefined : { baseline, "state": api.getState() };
+        throw error;
+      }
+    };
+
+    /**
+     * The baseline for the batch after a failed flush: keys that have not
+     * moved since the failure go back to the failed baseline, so they are
+     * diffed again. A key that has moved was written by an inbound batch, and
+     * keeps the captured value, or it would be written over the remote change.
+     */
+    const takeBatchBaseline = (captured: S): S => {
+      if (failedFlush === undefined) {
+        return captured;
+      }
+
+      const baseline = failedFlush.baseline as Record<string, unknown>;
+      const state = failedFlush.state as Record<string, unknown>;
+      const current = captured as Record<string, unknown>;
+      const merged = new Map(Object.entries(current));
+
+      failedFlush = undefined;
+
+      for (const key of new Set([...Object.keys(baseline), ...Object.keys(state)])) {
+        const isUnmoved =
+          Object.hasOwn(current, key) === Object.hasOwn(state, key) &&
+          Object.is(current[key], state[key]);
+
+        if (isUnmoved && Object.hasOwn(baseline, key)) {
+          merged.set(key, baseline[key]);
+        } else if (isUnmoved) {
+          merged.delete(key);
+        }
+      }
+
+      return Object.fromEntries(merged) as S;
+    };
+
     const scheduleOutbound = (capturedPreviousState: S) => {
       if (isDetached) {
         return;
@@ -718,12 +776,12 @@ const yjsImpl: YjsImpl = <S>(
         // Callers schedule BEFORE applying their write: zustand notifies
         // listeners synchronously inside set, so a set() made from a
         // subscriber must not claim the batch with a post-write baseline.
-        batchPreviousState = capturedPreviousState;
+        batchPreviousState = takeBatchBaseline(capturedPreviousState);
         // The guard makes api.yjs.flush() (synchronous drain) safe: a manual
         // flush clears the flag and the stale microtask becomes a no-op.
         queueMicrotask(() => {
           if (isOutboundPending) {
-            flushOutbound();
+            flushKeepingBaseline();
           }
         });
       }
@@ -870,7 +928,7 @@ const yjsImpl: YjsImpl = <S>(
       markHydrated,
       flush: () => {
         if (isOutboundPending) {
-          flushOutbound();
+          flushKeepingBaseline();
         }
       },
       isObsolete: () => isObsolete,
@@ -1088,7 +1146,7 @@ const yjsImpl: YjsImpl = <S>(
        */
       try {
         if (isOutboundPending) {
-          flushOutbound();
+          flushKeepingBaseline();
         }
       } finally {
         applyInboundBatch();
