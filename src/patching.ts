@@ -609,11 +609,23 @@ const applyChangesToSharedType = (
             const index = property as number;
             const { values } = value as ArrayElementRun;
 
-            if (type === changeType.update) {
-              sharedType.delete(index, values.length);
+            const replacedLength = type === changeType.update ? values.length : 0;
+
+            /*
+             * In a jsonElementKeys array a replacement goes in AFTER the
+             * elements it replaces, which are deleted once it is in. Deleting
+             * first places it between the live element before them and their
+             * tombstones, so rewriting one slot again and again leaves
+             * tombstones that Yjs can never merge: items kept, loaded and
+             * walked by every read for good. Behind them, successive
+             * tombstones share their neighbours and have consecutive clocks,
+             * so they collapse into one.
+             */
+            if (!isJsonElements && replacedLength > 0) {
+              sharedType.delete(index, replacedLength);
             }
 
-            sharedType.insert(index, values.map((element) => {
+            sharedType.insert(isJsonElements ? index + replacedLength : index, values.map((element) => {
               if (typeof element === "string") {
                 return options.disableYText ? element : stringToYText(element);
               }
@@ -629,6 +641,10 @@ const applyChangesToSharedType = (
 
               return element;
             }));
+
+            if (isJsonElements && replacedLength > 0) {
+              sharedType.delete(index, replacedLength);
+            }
           } else if (sharedType instanceof yjs.Text) {
             sharedType.insert(property as number, value as string);
           }
