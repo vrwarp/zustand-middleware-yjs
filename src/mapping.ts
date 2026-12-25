@@ -27,6 +27,69 @@ const isObject = (value: unknown): value is Record<string, unknown> => {
   );
 };
 
+const isUnsafeKey = (key: string): boolean => {
+  return key === "__proto__" || key === "constructor" || key === "prototype";
+};
+
+/** Lists up to this length are always scanned: a Set would not be faster. */
+const SHORT_KEY_LIST = 8;
+
+/** Scans of a longer list before a Set pays for itself. */
+const SCANS_BEFORE_SET = 16;
+
+/**
+ * Membership in one option list. It lives for a single public call, so it can
+ * never go stale if a caller mutates its option arrays between calls, and it
+ * builds a Set only once a tree has asked often enough to pay for one (most
+ * calls convert one small record).
+ */
+interface KeyLookup {
+  list: string[];
+  scans: number;
+  set: Set<string> | null;
+}
+
+const createKeyLookup = (list: string[] | undefined): KeyLookup => {
+  return { "list": list ?? [], "scans": 0, "set": null };
+};
+
+const hasKey = (lookup: KeyLookup, key: string): boolean => {
+  if (lookup.set !== null) {
+    return lookup.set.has(key);
+  }
+  if (lookup.list.length > SHORT_KEY_LIST) {
+    if (lookup.scans >= SCANS_BEFORE_SET) {
+      lookup.set = new Set(lookup.list);
+
+      return lookup.set.has(key);
+    }
+    lookup.scans = lookup.scans + 1;
+  }
+
+  return lookup.list.includes(key);
+};
+
+/** The normalized options, shared by every container of one converted tree. */
+interface TreeOptions {
+  disableYText: boolean;
+  /** The keys that decide Y.Text: yTextKeys or atomicKeys, by disableYText. */
+  textKeys: KeyLookup;
+  jsonElementKeys: KeyLookup;
+}
+
+const createTreeOptions = ({
+  atomicKeys,
+  disableYText = false,
+  yTextKeys,
+  jsonElementKeys,
+}: MappingOptions): TreeOptions => {
+  return {
+    disableYText,
+    "textKeys": createKeyLookup(disableYText ? yTextKeys : atomicKeys),
+    "jsonElementKeys": createKeyLookup(jsonElementKeys),
+  };
+};
+
 /**
  * Converts a string to a Y.Text object.
  *
@@ -84,7 +147,15 @@ export const toYArrayElements = (array: unknown[]): unknown[] => {
  */
 export const toJsonElement = (value: unknown): unknown => {
   if (Array.isArray(value)) {
-    return toYArrayElements(value).map((element) => toJsonElement(element));
+    const elements = toYArrayElements(value);
+    // A normalized array is already a fresh copy: convert it in place.
+    const jsonArray = elements === value ? [...elements] : elements;
+
+    for (let index = 0; index < jsonArray.length; index = index + 1) {
+      jsonArray[index] = toJsonElement(jsonArray[index]);
+    }
+
+    return jsonArray;
   }
   if (!isObject(value)) {
     return value;
@@ -92,13 +163,14 @@ export const toJsonElement = (value: unknown): unknown => {
 
   const json: Record<string, unknown> = {};
 
-  for (const [key, field] of Object.entries(value)) {
-    if (
-      key === "__proto__" ||
-      key === "constructor" ||
-      key === "prototype" ||
-      typeof field === "function"
-    ) {
+  for (const key of Object.keys(value)) {
+    if (isUnsafeKey(key)) {
+      continue;
+    }
+
+    const field = value[key];
+
+    if (typeof field === "function") {
       continue;
     }
     json[key] = toJsonElement(field);
@@ -116,6 +188,99 @@ export interface ArrayPlacement {
 }
 
 /**
+ * Elements handed to one Y.Array.insert: on a type that is not in a doc yet,
+ * yjs spreads them into call arguments, which overflows the stack for an
+ * array of some 100k elements.
+ */
+const INSERT_CHUNK = 10000;
+
+const writeArray = (
+  array: unknown[],
+  options: TreeOptions,
+  isJsonElements: boolean
+): yjs.Array<unknown> => {
+  const yarray = new yjs.Array<unknown>();
+  const elements = toYArrayElements(array);
+  // insert copies what it is given, so primitives need no copy of their own.
+  let mapped = elements;
+  let index = 0;
+
+  for (const value of elements) {
+    let stored = value;
+
+    if (typeof value === "string") {
+      stored = options.disableYText ? value : stringToYText(value);
+    } else if (typeof value === "object" && value !== null) {
+      if (Array.isArray(value)) {
+        stored = isJsonElements
+          ? toJsonElement(value)
+          : writeArray(value, options, false);
+      } else if (isObject(value)) {
+        stored = isJsonElements
+          ? toJsonElement(value)
+          // eslint-disable-next-line @typescript-eslint/no-use-before-define
+          : writeMap(value, options);
+      }
+    }
+
+    if (stored !== value) {
+      // Never write into the caller's array: it is store state.
+      if (mapped === array) {
+        mapped = [...array];
+      }
+      mapped[index] = stored;
+    }
+    index = index + 1;
+  }
+
+  if (mapped.length <= INSERT_CHUNK) {
+    yarray.insert(0, mapped);
+  } else {
+    for (let start = 0; start < mapped.length; start = start + INSERT_CHUNK) {
+      yarray.insert(start, mapped.slice(start, start + INSERT_CHUNK));
+    }
+  }
+
+  return yarray;
+};
+
+const writeMap = (
+  object: Record<string, unknown>,
+  options: TreeOptions
+): yjs.Map<unknown> => {
+  const ymap = new yjs.Map<unknown>();
+
+  for (const key of Object.keys(object)) {
+    if (isUnsafeKey(key)) {
+      continue;
+    }
+
+    const value = object[key];
+
+    if (typeof value === "function") {
+      continue;
+    }
+    if (typeof value === "string") {
+      const isListed = hasKey(options.textKeys, key);
+      const isWantsYText = options.disableYText ? isListed : !isListed;
+
+      ymap.set(key, isWantsYText ? stringToYText(value) : value);
+    } else if (Array.isArray(value)) {
+      ymap.set(
+        key,
+        writeArray(value, options, hasKey(options.jsonElementKeys, key))
+      );
+    } else if (isObject(value)) {
+      ymap.set(key, writeMap(value, options));
+    } else {
+      ymap.set(key, value);
+    }
+  }
+
+  return ymap;
+};
+
+/**
  * Converts an array to a Y.Array object.
  *
  * @param array - The array to convert.
@@ -127,36 +292,25 @@ export interface ArrayPlacement {
 export const arrayToYArray = (
   array: unknown[],
   {
-    atomicKeys = [],
-    disableYText = false,
-    yTextKeys = [],
-    jsonElementKeys = [],
+    atomicKeys,
+    disableYText,
+    yTextKeys,
+    jsonElementKeys,
     key,
   }: MappingOptions & ArrayPlacement = {}
 ): yjs.Array<unknown> => {
-  const options = { atomicKeys, disableYText, yTextKeys, jsonElementKeys };
-  const isJsonElements = key !== undefined && jsonElementKeys.includes(key);
-  const yarray = new yjs.Array<unknown>();
-  const mappedArray: unknown[] = [];
+  const options = createTreeOptions({
+    atomicKeys,
+    disableYText,
+    yTextKeys,
+    jsonElementKeys,
+  });
 
-  for (const value of toYArrayElements(array)) {
-    if (typeof value === "string") {
-      mappedArray.push(options.disableYText ? value : stringToYText(value));
-    } else if (isJsonElements && (Array.isArray(value) || isObject(value))) {
-      mappedArray.push(toJsonElement(value));
-    } else if (Array.isArray(value)) {
-      mappedArray.push(arrayToYArray(value, options));
-    } else if (isObject(value)) {
-      // eslint-disable-next-line @typescript-eslint/no-use-before-define
-      mappedArray.push(objectToYMap(value, options));
-    } else {
-      mappedArray.push(value);
-    }
-  }
-
-  yarray.insert(0, mappedArray);
-
-  return yarray;
+  return writeArray(
+    array,
+    options,
+    key !== undefined && hasKey(options.jsonElementKeys, key)
+  );
 };
 
 /**
@@ -179,44 +333,20 @@ export const yArrayToArray = (yarray: yjs.Array<unknown>): unknown[] => {
 export const objectToYMap = (
   object: Record<string, unknown>,
   {
-    atomicKeys = [],
-    disableYText = false,
-    yTextKeys = [],
-    jsonElementKeys = [],
+    atomicKeys,
+    disableYText,
+    yTextKeys,
+    jsonElementKeys,
   }: MappingOptions = {}
 ): yjs.Map<unknown> => {
-  const options = { atomicKeys, disableYText, yTextKeys, jsonElementKeys };
-  const ymap = new yjs.Map<unknown>();
+  const options = createTreeOptions({
+    atomicKeys,
+    disableYText,
+    yTextKeys,
+    jsonElementKeys,
+  });
 
-  for (const [key, value] of Object.entries(object)) {
-    if (
-      key === "__proto__" ||
-      key === "constructor" ||
-      key === "prototype" ||
-      typeof value === "function"
-    ) {
-      continue;
-    }
-    if (typeof value === "string") {
-      const isWantsYText = options.disableYText
-        ? options.yTextKeys.includes(key)
-        : !options.atomicKeys.includes(key);
-
-      if (isWantsYText) {
-        ymap.set(key, stringToYText(value));
-      } else {
-        ymap.set(key, value);
-      }
-    } else if (Array.isArray(value)) {
-      ymap.set(key, arrayToYArray(value, { ...options, key }));
-    } else if (isObject(value)) {
-      ymap.set(key, objectToYMap(value, options));
-    } else {
-      ymap.set(key, value);
-    }
-  }
-
-  return ymap;
+  return writeMap(object, options);
 };
 
 /**
