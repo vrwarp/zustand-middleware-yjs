@@ -1112,6 +1112,11 @@ records and one changed field, a flush allocates 2.9 MB instead of about
 10.7 MB. This saves garbage, not time: the walk is still O(total state).
 `scopedDiff` is what removes that.
 
+The key-scoped read of `scopedDiff` (§11) goes through the same reader. A
+remote append to a top-level list of 200 records with one nested map each
+made 402 `toJSON` calls and now makes at most 2, and the other rows keep
+their identity.
+
 ### 25. Arrays under `scopedDiff` were read whole
 
 Record levels were pruned by identity, but an array leaf was serialized and
@@ -1531,7 +1536,8 @@ assertions:
 - §22 to §30 count changes, Yjs items, property reads, `toJSON` calls and
   transactions, or check identity, and back that with fast-check properties
   against a reference: `src/text-diff-budget.spec.ts` (§22),
-  `src/array-block-splice.spec.ts` (§23), `src/shared-json.spec.ts` (§24),
+  `src/array-block-splice.spec.ts` (§23), `src/shared-json.spec.ts` and
+  `src/scoped-inbound-shared-read.spec.ts` (§24),
   `src/scoped-array-append.spec.ts` (§25), `src/scoped-key-union.spec.ts`,
   `src/sanitize-single-pass.spec.ts`, `src/linear-appliers.spec.ts` and
   `src/mapping-allocation.spec.ts` (§26), `src/store-release.spec.ts` (§27),

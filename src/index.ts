@@ -23,7 +23,6 @@ import {
   patchSharedType,
   patchSharedTypeScoped,
   patchStore,
-  pickMapJson,
   readInboundJson,
   truncateAtArrayIndex,
   UNCOUNTED_ARRAY_INDEX,
@@ -996,16 +995,18 @@ const yjsImpl: YjsImpl = <S>(
     let pendingShallowKeys: Set<string> | undefined;
 
     /**
-     * The JSON of the given top-level keys of the data map, for a
-     * key-scoped patch (only those keys are serialized). A key the map lacks
-     * is left out, so the patch deletes it from state (unless merge-defaults
-     * retains it).
+     * JSON of the given top-level keys as the doc holds them now, for a
+     * key-scoped patch: only those keys are read, and only what differs from
+     * `state` is serialized (see readReplicatedJson; pass `isSanitized`). A key
+     * the map lacks is left out, so the patch deletes it from state (unless
+     * merge-defaults retains it).
      */
     const readKeysJson = (
       dataMap: yjs.Map<unknown> | undefined,
-      keys: ReadonlySet<string>
+      keys: ReadonlySet<string>,
+      state: unknown
     ): Record<string, unknown> =>
-      { return dataMap === undefined ? {} : pickMapJson(dataMap, keys) };
+      { return dataMap === undefined ? {} : readInboundJson(dataMap, state, { "syncedKeys": keys, jsonElementKeys }) };
 
     /** Applies the doc changes of the current inbound batch to state. */
     const applyInboundBatch = () => {
@@ -1090,7 +1091,8 @@ const yjsImpl: YjsImpl = <S>(
             // Patched on top of the branches, so the batch is one setState.
             const nextState = shallowAffectedKeys.size === 0
               ? branchState
-              : computeInboundState(branchState, readKeysJson(dataMap, shallowAffectedKeys), {
+              : computeInboundState(branchState, readKeysJson(dataMap, shallowAffectedKeys, branchState), {
+                isSanitized: true,
                 syncedKeys: shallowAffectedKeys,
                 suppressTopLevelDeleteKeys: declaredDefaultKeys,
                 jsonElementKeys,
@@ -1105,7 +1107,8 @@ const yjsImpl: YjsImpl = <S>(
           }
         }
 
-        patchStore(storeForPatch, readKeysJson(dataMap, affectedKeys), {
+        patchStore(storeForPatch, readKeysJson(dataMap, affectedKeys, storeForPatch.getState()), {
+          isSanitized: true,
           syncedKeys: affectedKeys,
           suppressTopLevelDeleteKeys: declaredDefaultKeys,
           jsonElementKeys,
