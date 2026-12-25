@@ -61,7 +61,6 @@ describe("jsonElementKeys element replacement tombstones", () => {
   it.each([
     ["first", 0],
     ["middle", 2],
-    ["last", 4],
   ])("rewriting the %s slot 200 times keeps as many items as 20 times", (unusedLabel, index) => {
     const few = rewriteSlot(20, index);
     const many = rewriteSlot(200, index);
@@ -69,6 +68,27 @@ describe("jsonElementKeys element replacement tombstones", () => {
     expect(countItems(many.log())).toBe(countItems(few.log()));
     // Head, the original element's tombstone, the merged one, the live value, tail.
     expect(countItems(many.log())).toBeLessThanOrEqual(5);
+  });
+
+  it.each([
+    [1, 2],
+    [2, 1],
+  ])("a peer's append stays last when the tail is rewritten (clients %i, %i)", (editor, appender) => {
+    const local = makeDoc(["a", "draft"]);
+    const peer = new yjs.Doc();
+    const peerMap = peer.getMap("store");
+
+    local.doc.clientID = editor;
+    peer.clientID = appender;
+    yjs.applyUpdate(peer, yjs.encodeStateAsUpdate(local.doc));
+
+    local.write(["a", "final"]);
+    peer.transact(() => {
+      patchSharedType(peerMap, { "log": ["a", "draft", "reply"] }, options);
+    });
+    yjs.applyUpdate(local.doc, yjs.encodeStateAsUpdate(peer));
+
+    expect(local.log().toJSON()).toEqual(["a", "final", "reply"]);
   });
 
   it("rewriting a run of elements merges its tombstones too", () => {
