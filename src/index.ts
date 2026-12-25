@@ -229,6 +229,24 @@ export interface YjsStoreHandle {
   flush: () => void;
   /** True once the schema-version poison pill permanently halted sync. */
   isObsolete: () => boolean;
+  /**
+   * Disconnects the store from the doc so both can be garbage collected
+   * independently. The doc otherwise references every store ever created on
+   * it, so a store with a shorter life than its doc (one per component, route
+   * or `scope` key) must be destroyed when its owner goes away: in the cleanup
+   * of the React effect that owns it, or on a route change.
+   *
+   * A pending set() is written to the doc first. After that the store keeps
+   * working locally: its set() calls no longer reach the doc, and remote
+   * changes (including one received but not yet applied) no longer reach it.
+   * The doc's data is left alone, and hasHydrated / whenHydrated keep their
+   * values, so a promise still pending stays pending. Idempotent and
+   * permanent: create a new store to sync again.
+   *
+   * @example
+   * useEffect(() =\> () =\> getYjsStoreHandle(store).destroy(), [store]);
+   */
+  destroy: () => void;
 }
 
 /**
@@ -257,6 +275,13 @@ type YjsImpl = <T>(
   config: StateCreator<T>,
   options?: YjsOptions
 ) => StateCreator<T>;
+
+/**
+ * Whether a Y.Map holds no key. `Y.Map#size` builds an array of every entry
+ * to count them; this stops at the first one.
+ */
+const isEmptyMap = (map: yjs.Map<unknown>): boolean =>
+  map.keys().next().done === true;
 
 /**
  * What a store's flush wrote, recorded in the meta of a transaction it shares
@@ -404,10 +429,18 @@ const yjsImpl: YjsImpl = <S>(
       });
     }
 
+    // True once sync is off for good: the poison pill fired, or destroy().
+    let isDetached = isObsolete;
+    /** Read through a call where a user callback may just have changed it. */
+    const hasDetached = (): boolean => isDetached;
+    /** Replaced once the doc listener it removes exists, at the end of setup. */
+    let detach: () => void = () => undefined;
+
     // Initialize the loading state.
     let isLoaded = false;
+    const loadedDataMap = isObsolete ? undefined : getDataMap();
 
-    if (!isObsolete && (getDataMap()?.size ?? 0) > 0) {
+    if (loadedDataMap !== undefined && !isEmptyMap(loadedDataMap)) {
       isLoaded = true;
       onLoaded?.();
     }
@@ -546,7 +579,7 @@ const yjsImpl: YjsImpl = <S>(
 
       // The poison pill may have fired after this flush was queued (a remote
       // schema bump in the same tick): never write legacy state over it.
-      if (isObsolete) {
+      if (isDetached) {
         return;
       }
 
@@ -667,7 +700,7 @@ const yjsImpl: YjsImpl = <S>(
     };
 
     const scheduleOutbound = (capturedPreviousState: S) => {
-      if (isObsolete) {
+      if (isDetached) {
         return;
       } // Prevent local state from polluting newer CRDT schemas
 
@@ -798,7 +831,7 @@ const yjsImpl: YjsImpl = <S>(
 
     const creationDataMap = getDataMap();
 
-    if (!isObsolete && creationDataMap !== undefined && creationDataMap.size > 0) {
+    if (!isObsolete && creationDataMap !== undefined && !isEmptyMap(creationDataMap)) {
       initialState = computeInboundState(
         initialState,
         readReplicatedJson(creationDataMap, initialState),
@@ -833,6 +866,17 @@ const yjsImpl: YjsImpl = <S>(
         }
       },
       isObsolete: () => isObsolete,
+      destroy: () => {
+        // Detach even when the flush throws (a value Yjs cannot store), or
+        // the store the caller is discarding would leak after all.
+        try {
+          if (isOutboundPending) {
+            flushOutbound();
+          }
+        } finally {
+          detach();
+        }
+      },
     };
 
     (api as unknown as { yjs: YjsStoreHandle }).yjs = handle;
@@ -915,7 +959,8 @@ const yjsImpl: YjsImpl = <S>(
 
       // A later transaction in this batch may have fired the poison pill: the
       // doc now holds newer-schema data the legacy store must never absorb.
-      if (isObsolete) {
+      // Or the store was destroyed while the batch was queued.
+      if (isDetached) {
         pendingInboundKeys = undefined;
         hasPendingInboundFull = false;
 
@@ -1151,16 +1196,22 @@ const yjsImpl: YjsImpl = <S>(
       return foreignKeys;
     };
 
-    rootMap.observeDeep((events: yjs.YEvent<yjs.AbstractType<unknown>>[], transaction) => {
-      if (isObsolete) {
+    const onRootEvents = (
+      events: yjs.YEvent<yjs.AbstractType<unknown>>[],
+      transaction: yjs.Transaction
+    ): void => {
+      // Yjs finishes the listener array it is iterating, so a store detached
+      // by an earlier listener of this transaction is still called once.
+      if (isDetached) {
         return;
-      } // Permanently disabled
+      }
 
       // 1. Poison Pill Check.
       const incomingVersion = getNewerSchemaVersion();
 
       if (incomingVersion !== undefined) {
         isObsolete = true;
+        detach();
         onObsolete?.(incomingVersion);
 
         return;
@@ -1184,6 +1235,11 @@ const yjsImpl: YjsImpl = <S>(
       if (!isLoaded && transaction.origin !== api) {
         isLoaded = true;
         onLoaded?.();
+
+        // onLoaded may destroy the store: collect nothing for it.
+        if (hasDetached()) {
+          return;
+        }
       }
 
       // 3. Local Echo Suppression.
@@ -1306,7 +1362,37 @@ const yjsImpl: YjsImpl = <S>(
         isUpdatePending = true;
         queueMicrotask(processBatch);
       }
-    });
+    };
+
+    /**
+     * Turns sync off for good and drops everything held only for it. The
+     * doc's listener is what keeps the store (its state and subscribers)
+     * reachable, and it costs every later transaction a call. The flush and
+     * batch microtasks already queued find nothing pending.
+     */
+    detach = () => {
+      if (isDetached) {
+        return;
+      }
+
+      isDetached = true;
+      rootMap.unobserveDeep(onRootEvents);
+
+      isOutboundPending = false;
+      isBackfillDeferred = false;
+      batchPreviousState = undefined;
+      unappliedInboundTargets = undefined;
+      pendingInboundKeys = undefined;
+      hasPendingInboundFull = false;
+      pendingInboundPaths = undefined;
+      pendingInboundKeyPaths = undefined;
+      pendingShallowKeys = undefined;
+    };
+
+    // A store obsolete at creation never syncs, so it never listens.
+    if (!isDetached) {
+      rootMap.observeDeep(onRootEvents);
+    }
 
     // Return the initial state to create or the next middleware.
     return initialState;
