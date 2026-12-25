@@ -5,12 +5,19 @@ import type {
 } from "zustand";
 import { isDeepEqualForDiff } from "./diff";
 import { isDevEnvironment } from "./env";
+import {
+  createUnappliedTargets,
+  getInboundEvents,
+  getScopeEvents,
+  type InboundEvent,
+  recordUnappliedEvent,
+  type UnappliedTargets,
+} from "./inbound-events";
 import { toJsonElement } from "./mapping";
 import {
   assertScopedDiffConvergence,
   computeInboundState,
   computeInboundStateForPaths,
-  getEventPathWithoutIndices,
   hasScopedChanges,
   type InboundPath,
   patchSharedType,
@@ -483,7 +490,7 @@ const yjsImpl: YjsImpl = <S>(
     // The shared types those unapplied transactions changed (their event
     // targets), each with the keys they changed in it when it is a Y.Map,
     // for the same-tick flush's three-way array merge.
-    let unappliedInboundTargets: Map<yjs.AbstractType<unknown>, Set<string>> | undefined;
+    let unappliedInboundTargets: UnappliedTargets | undefined;
 
     /*
      * The doc state an inbound patch is applying right now. A middleware
@@ -601,12 +608,13 @@ const yjsImpl: YjsImpl = <S>(
        */
       const openTransactionTargets = getOpenTransactionTargets();
       const hasUnappliedInbound = isUpdatePending || openTransactionTargets !== undefined;
-      let unappliedTargets: ReadonlyMap<unknown, ReadonlySet<string>> | undefined = unappliedInboundTargets;
+      let unappliedTargets: ReadonlyMap<unknown, ReadonlySet<string>> | undefined =
+        unappliedInboundTargets?.keysByTarget;
 
-      if (unappliedInboundTargets === undefined) {
+      if (unappliedTargets === undefined) {
         unappliedTargets = openTransactionTargets;
       } else if (openTransactionTargets !== undefined) {
-        const mergedTargets = new Map<unknown, ReadonlySet<string>>(unappliedInboundTargets);
+        const mergedTargets = new Map<unknown, ReadonlySet<string>>(unappliedTargets);
 
         for (const [type, keys] of openTransactionTargets) {
           const inboundKeys = mergedTargets.get(type);
@@ -1088,40 +1096,19 @@ const yjsImpl: YjsImpl = <S>(
     };
 
     /**
-     * The root-relative path of an event's target. Each filter below reads
-     * it once per event instead of `event.path`, which Yjs recomputes on
-     * every read at O(index) per array ancestor (see
-     * getEventPathWithoutIndices). Array positions hold a placeholder, since
-     * every reader cuts the path at its first array index anyway, except
-     * where a position is read as a key: the top-level key and, below this
-     * store's scope key, the store key. Only a degenerate doc has an array
-     * there (a scope key holding a Y.Array, say), and it takes `event.path`
-     * for the real index.
+     * The root-relative path of an event's target, shared by every store on
+     * the root map (see getInboundEvents) instead of `event.path`, which Yjs
+     * recomputes on every read at O(index) per array ancestor. Array
+     * positions hold a placeholder, since every reader cuts the path at its
+     * first array index anyway, except where a position is read as a key:
+     * below this store's scope key, the store key. Only a degenerate doc has
+     * an array there (a scope key holding a Y.Array), and it takes
+     * `event.path` for the real index.
      */
-    const getEventPath = (event: yjs.YEvent<yjs.AbstractType<unknown>>): InboundPath => {
-      const path = getEventPathWithoutIndices(event);
-      const keySegments = scopeKey !== undefined && path[0] === scopeKey ? 2 : 1;
-      const firstIndex = path.indexOf(UNCOUNTED_ARRAY_INDEX);
-
-      return firstIndex === -1 || firstIndex >= keySegments ? path : event.path;
-    };
-
-    /**
-     *
-     * Scope relevance filter: without scoping every event is relevant; with
-     * scoping only transactions touching scope.key reach the store (deep
-     * events carry the key in path[0]; root-map events name it in
-     * changes.keys). Sibling entries never trigger inbound patches.
-     */
-    const touchesScope = (events: yjs.YEvent<yjs.AbstractType<unknown>>[]): boolean =>
-      { return scopeKey === undefined ||
-      events.some((event) => {
-        const path = getEventPath(event);
-
-        return path.length > 0
-          ? String(path[0]) === scopeKey
-          : event.changes.keys.has(scopeKey);
-      }) };
+    const getEventPath = ({ event, path }: InboundEvent): InboundPath =>
+      { return scopeKey !== undefined && path[0] === scopeKey && path[1] === UNCOUNTED_ARRAY_INDEX
+        ? event.path
+        : path };
 
     /**
      *
@@ -1132,7 +1119,7 @@ const yjsImpl: YjsImpl = <S>(
      * narrowed (the scoped child was replaced or removed after the flush).
      */
     const getForeignKeys = (
-      events: yjs.YEvent<yjs.AbstractType<unknown>>[],
+      events: readonly InboundEvent[],
       ownFlush: OwnFlush
     ): Set<string> | undefined => {
       const { dataMap, state } = ownFlush;
@@ -1143,8 +1130,9 @@ const yjsImpl: YjsImpl = <S>(
 
       const changedKeys = new Set<string>();
 
-      for (const event of events) {
-        const path = getEventPath(event);
+      for (const inbound of events) {
+        const { event } = inbound;
+        const path = getEventPath(inbound);
 
         if (scopeKey !== undefined && path.length === 0) {
           // The scoped child itself was placed in this transaction. Yjs raises
@@ -1152,7 +1140,7 @@ const yjsImpl: YjsImpl = <S>(
           // key it has held is a candidate: `_map` also keeps a key set and
           // deleted again (say, the flush created it and the caller deleted
           // it), which keys() leaves out.
-          if (event.changes.keys.has(scopeKey)) {
+          if (event.keys.has(scopeKey)) {
             for (const key of dataMap._map.keys()) {
               changedKeys.add(key);
             }
@@ -1163,7 +1151,7 @@ const yjsImpl: YjsImpl = <S>(
           if (storePath.length > 0) {
             changedKeys.add(String(storePath[0]));
           } else {
-            // keysChanged, not changes.keys: the latter leaves out a key that
+            // keysChanged, not keys: the latter leaves out a key that
             // did not exist before the transaction and was set and deleted
             // inside it, such as one the flush created and the caller deleted.
             for (const key of (event as yjs.YMapEvent<unknown>).keysChanged as Set<string>) {
@@ -1180,16 +1168,22 @@ const yjsImpl: YjsImpl = <S>(
        * (toJsonElement: an array's holes and undefined elements as null, no
        * functions), not with state[key] itself: a state array holding a
        * hole compares unequal to the null stored for it, which would take
-       * the store's own write for the caller's.
+       * the store's own write for the caller's. That form is a deep copy,
+       * so compare with state[key] first: equal to it is also equal to its
+       * stored form, and most keys here are the store's own unchanged write.
        */
       for (const key of changedKeys) {
         const value = dataMap.get(key);
-        const isFlushed = dataMap.has(key)
-          ? Object.hasOwn(state, key) && isDeepEqualForDiff(
-            value instanceof yjs.AbstractType ? value.toJSON() : value,
-            toJsonElement(state[key])
-          )
-          : !Object.hasOwn(state, key);
+        let isFlushed = !Object.hasOwn(state, key);
+
+        if (dataMap.has(key)) {
+          const json: unknown = !isFlushed && value instanceof yjs.AbstractType ? value.toJSON() : value;
+
+          isFlushed = !isFlushed && (
+            isDeepEqualForDiff(json, state[key]) ||
+            isDeepEqualForDiff(json, toJsonElement(state[key]))
+          );
+        }
 
         if (!isFlushed) {
           foreignKeys.add(key);
@@ -1220,7 +1214,12 @@ const yjsImpl: YjsImpl = <S>(
         return;
       }
 
-      if (!touchesScope(events)) {
+      // Scope relevance filter: without scoping every event is relevant; with
+      // scoping only transactions touching scope.key reach the store. Sibling
+      // entries never trigger inbound patches.
+      const scopeEvents = scopeKey === undefined ? undefined : getScopeEvents(events, scopeKey);
+
+      if (scopeEvents?.length === 0) {
         return;
       }
 
@@ -1228,7 +1227,7 @@ const yjsImpl: YjsImpl = <S>(
       // origin, so the origin checks below would take it for a remote write.
       // Narrow such a batch to the caller's writes; none means a local echo.
       const ownFlush = transaction.meta.get(api) as OwnFlush | undefined;
-      const foreignKeys = ownFlush === undefined ? undefined : getForeignKeys(events, ownFlush);
+      const foreignKeys = ownFlush === undefined ? undefined : getForeignKeys(scopeEvents ?? getInboundEvents(events), ownFlush);
 
       if (foreignKeys?.size === 0) {
         return;
@@ -1313,14 +1312,15 @@ const yjsImpl: YjsImpl = <S>(
          * deleted) makes that key shallow: the key-scoped patch reconciles
          * that whole key and applies the merge-defaults delete suppression.
          */
-        for (const event of events) {
-          const eventPath = getEventPath(event);
+        for (const inbound of scopeEvents ?? getInboundEvents(events)) {
+          const { event } = inbound;
+          const eventPath = getEventPath(inbound);
 
           if (scopeKey === undefined) {
             if (eventPath.length > 0) {
               collectBranchEvent(event, eventPath);
             } else {
-              for (const key of event.changes.keys.keys()) {
+              for (const key of event.keys.keys()) {
                 keys.add(key);
                 shallowKeys.add(key);
               }
@@ -1328,12 +1328,12 @@ const yjsImpl: YjsImpl = <S>(
           } else if (eventPath.length === 0) {
             // The scoped child itself was inserted/replaced/deleted on the root
             // map: fall back to a full inbound patch for this batch.
-            if (event.changes.keys.has(scopeKey)) {
+            if (event.keys.has(scopeKey)) {
               hasPendingInboundFull = true;
             }
           } else if (String(eventPath[0]) === scopeKey) {
             if (eventPath.length === 1) {
-              for (const key of event.changes.keys.keys()) {
+              for (const key of event.keys.keys()) {
                 keys.add(key);
                 shallowKeys.add(key);
               }
@@ -1346,17 +1346,16 @@ const yjsImpl: YjsImpl = <S>(
 
       // Until processBatch applies this transaction, a flush must not undo
       // it: record what it changed (see patchSharedTypeScoped).
-      unappliedInboundTargets = unappliedInboundTargets ?? new Map();
+      unappliedInboundTargets = unappliedInboundTargets ?? createUnappliedTargets();
 
-      for (const event of events) {
-        const changedKeys = unappliedInboundTargets.get(event.target) ?? new Set<string>();
-
-        if (event.target instanceof yjs.Map) {
-          for (const key of (event as yjs.YMapEvent<unknown>).keysChanged as Set<string>) {
-            changedKeys.add(key);
-          }
+      if (scopeEvents === undefined) {
+        for (const event of events) {
+          recordUnappliedEvent(unappliedInboundTargets, event);
         }
-        unappliedInboundTargets.set(event.target, changedKeys);
+      } else {
+        for (const { event } of scopeEvents) {
+          recordUnappliedEvent(unappliedInboundTargets, event);
+        }
       }
 
       // 4. Microtask Coalescing.
