@@ -591,8 +591,10 @@ const yjsImpl: YjsImpl = <S>(
       batchPreviousState = undefined;
 
       // The poison pill may have fired after this flush was queued (a remote
-      // schema bump in the same tick): never write legacy state over it.
-      if (isDetached) {
+      // schema bump in the same tick), or the newer schema may be in the doc
+      // before this store's listener has seen it (flush() or destroy() from
+      // another store's onObsolete): never write legacy state over it.
+      if (isDetached || getNewerSchemaVersion() !== undefined) {
         return;
       }
 
@@ -936,10 +938,7 @@ const yjsImpl: YjsImpl = <S>(
         // Detach even when the flush throws (a value Yjs cannot store), or
         // the store the caller is discarding would leak after all.
         try {
-          // A newer schema can be in the doc before this store's listener has
-          // seen it (destroy() from another store's onObsolete): never write
-          // over it.
-          if (isOutboundPending && getNewerSchemaVersion() === undefined) {
+          if (isOutboundPending) {
             flushOutbound();
           }
         } finally {

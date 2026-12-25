@@ -1059,11 +1059,13 @@ const isOutboundKeyChanged = (
   const prevValue = getOwnValue(prevRecord, key);
   const nextValue = getOwnValue(newRecord, key);
 
-  if (prevValue instanceof Function || nextValue instanceof Function) {
+  const isInNewRecord = Object.hasOwn(newRecord, key);
+
+  // Functions are not stored, so a key that holds one, or held one until it
+  // was removed, has nothing to write. One that turned into data does.
+  if (nextValue instanceof Function || (prevValue instanceof Function && !isInNewRecord)) {
     return false;
   }
-
-  const isInNewRecord = Object.hasOwn(newRecord, key);
 
   if (!Object.is(prevValue, nextValue) || isInNewRecord !== Object.hasOwn(prevRecord, key)) {
     return true;
@@ -1318,7 +1320,11 @@ const scopedPatchKey = (
       if (prevChild !== undefined && Object.is(prevChild, nextChild)) {
         continue;
       }
-      if (prevChild instanceof Function || nextChild instanceof Function) {
+      // Functions are not stored (see isOutboundKeyChanged).
+      if (
+        nextChild instanceof Function ||
+        (prevChild instanceof Function && !Object.hasOwn(nextValue, childKey))
+      ) {
         continue;
       }
 
