@@ -11,6 +11,14 @@ Reproduce all numbers with:
 npm run bench
 ```
 
+Allocation and retained document size per operation (§22 to §29) are measured
+by a separate script, which needs access to the garbage collector:
+
+```sh
+TS_NODE_PROJECT=bench/tsconfig.json node --expose-gc \
+  --max-semi-space-size=128 -r ts-node/register/transpile-only bench/memory.ts
+```
+
 The suite lives in `bench/` and covers text diffing, Y.Text patching, array
 diffing, end-to-end outbound/inbound flushes, a simulated long editing session
 ("aged document"), and a downstream-shaped scenario where one top-level key
@@ -1055,6 +1063,139 @@ re-render), and a `scopedDiff` store with `syncedKeys` already skipped two
 of the three shapes. It matters mainly for stores wrapped in persist or
 devtools, and for several legacy-mode stores partitioning one map.
 
+### 22. The text differ had no upper bound
+
+The differ is cheap for a small edit and quadratic for a rewrite. Replacing a
+3,000-character `Y.Text` took 967 ms and 453 MB of heap, and described the
+result as 4,612 edits, most of them Yjs items the doc keeps forever. A pasted
+block also travelled through the change list as one tuple per character.
+
+**Fix:** the differ stores its steps in a typed array and gives up after one
+million of them. The text is then diffed word by word, and a rewrite too
+large even for that replaces the changed window. Steps forced by a mere
+difference in length do not count for the first sixteen passes, so a few
+edits next to a large paste leave the text between them alone. The `Y.Text`
+path also asks for runs, so a block is one change. The same rewrite takes
+40 ms and 26 MB and leaves 2 edits; a 20,000-character paste is 1 change.
+
+Trade-off: a text without any whitespace (CJK, base64) has no words to fall
+back to. More than about a thousand scattered edits in one tick replace its
+whole changed window, which moves a peer's concurrent edit inside it.
+
+### 23. Block splices in arrays that share no identity
+
+§10 recognises a large splice by the identity of the surviving elements. A
+default-mode flush, a nested array and every inbound patch diff against a
+fresh `toJSON()` snapshot, which shares none, so a splice beyond the
+10-element lookahead rewrote every element after it.
+
+**Fix:** the differ measures the common suffix once, at the first mismatch
+where the remaining lengths differ. If that suffix is all the shorter side
+has left, the difference in length is the splice. One further probe, at
+exactly that distance, finds a splice combined with later edits. Dropping
+the first 200 of 500 records wrote 600 new items (10,168 B) and now writes
+none (11 B), and in state the 300 survivors keep their identity.
+
+Not covered: a head trim of more than 10 elements combined with an append,
+without an identity hint. It still rewrites the array.
+
+### 24. Snapshots of data that did not change
+
+In the default mode every flush and every full inbound batch built
+`toJSON()` of the whole map, though nearly all of it equals state.
+
+**Fix:** `readSharedJson` (`src/shared-json.ts`) walks a shared type next to
+the state value that mirrors it and returns state's own object for every
+equal subtree. The differ then stops at the shared identity. With 5,000
+records and one changed field, a flush allocates 2.9 MB instead of about
+10 MB, and an inbound batch that changes nothing 3.4-4.7 MB instead of
+10.7 MB. This saves garbage, not time: the walk is still O(total state).
+`scopedDiff` is what removes that.
+
+### 25. Arrays under `scopedDiff` were read whole
+
+Record levels were pruned by identity, but an array leaf was serialized and
+deep-compared whole on every write, so appending one log entry cost
+O(array).
+
+**Fix:** when the doc's array is as long as the previous state's, only the
+window between the elements both states share by identity is read from the
+doc. An append to 20,000 records went from 63 ms and 19.8 MB to 1.8 ms and
+38 KB. A consequence of the immutable-update contract: an element mutated in
+place and published through a new outer array is no longer written.
+
+A capped log (`[...list.slice(1), entry]`) shares nothing by position, so it
+still reads the whole array.
+
+### 26. Allocation per level, per key and per element
+
+Each of these was repeated work inside a walk that is needed anyway:
+
+| walk | before | after |
+|---|---:|---:|
+| `scopedDiff` flush, one key of a 10,000-key record: key union | 1,574 KB | 428 KB |
+| sanitizing inbound JSON, 200 records at each of 16 levels: keys read | 33,960 | 3,237 |
+| inbound insert of 6,000 elements at the head of 60,000 | 88 ms | 13 ms |
+| JS to Yjs conversion of 3,000 rows, `Y.Text` strings | 16.7 MB | 10.4 MB |
+| JS to Yjs conversion of 3,000 rows, `jsonElementKeys` | 3.06 MB | 1.19 MB |
+
+The array applier rebuilds the array in one forward pass instead of one
+`splice` per change, sanitizing is a single copy-on-write pass, and equality
+checks stop at the first difference. Converting an array of some 100,000
+elements used to throw a `RangeError`, because yjs spreads the content of an
+unattached array into call arguments; it is now inserted in chunks.
+
+### 27. Stores the doc never let go of
+
+The middleware observes the root map, and that listener lived as long as the
+doc. A store created per component, per route or per `scope` key stayed
+reachable with all of its state after its owner was gone, and every
+transaction still called it.
+
+**Fix:** `getYjsStoreHandle(store).destroy()` writes a pending `set()`,
+removes the listener and drops the batch state. The schema-version poison
+pill detaches the store in the same way. After 1,000 discarded stores of
+1,000 numbers each, the retained heap is 0.04 MB instead of 10.7 MB.
+
+### 28. Work for writes and events that change nothing
+
+- A scoped flush without a changed replicated key (a local-only key, an
+  action, an identical value) still opened a transaction, which copies the
+  doc's state vector twice and runs every transaction listener. It now opens
+  none: 500 such flushes on a doc with 3,000 client IDs took 264 ms and take
+  6.4 ms.
+- Stores scoped into one root map each walked the path of every event. The
+  paths are now worked out once per transaction and shared
+  (`src/inbound-events.ts`): 5,000 events with 20 scoped stores went from
+  102 to 47 ms, and the heap held until the batch runs from 21.4 to 3.0 MB.
+- Doc data under a key that holds a function in state is ignored, but it was
+  listed as a change by every inbound batch, so each one rebuilt the state
+  and notified every subscriber. It no longer does.
+
+### 29. Rewritten elements of `jsonElementKeys` arrays
+
+Changed records were replaced with one delete and one insert each, which is
+quadratic inside Yjs (§16), and every rewrite of a primitive left a tombstone
+that could never merge with the previous one.
+
+**Fix:** neighbouring replacements are written as one run: marking 4,000
+records as read went from 630 to 12 ms. Rewritten primitives are inserted
+before the old ones are deleted, so their tombstones merge: 1,000 rewrites of
+one number leave 5 items (93 B) instead of 1,002 (12,923 B). The last
+element of an array keeps the old order, so that a peer's concurrent append
+stays behind it.
+
+Not covered: a changed JSON record, and a primitive in an array that is not
+listed in `jsonElementKeys`, still leave one tombstone per rewrite.
+
+### 30. Correctness fixes found on the way
+
+- A flush that threw midway (a value Yjs cannot store) dropped its baseline.
+  Under `scopedDiff` the keys it had not reached were then never written.
+- A scoped flush skipped a key that turned from a function into data.
+- `flush()` could write over a doc that already held a newer schema, when it
+  ran before the store's own listener had seen the version.
+
 ## Downstream-shaped aging scenario (one hot top-level key)
 
 `bench/versicle.ts` models the shape §9 and §10 were found in: a single
@@ -1205,14 +1346,18 @@ run-to-run.)
   block splices (head/mid removals and insertions of any size) are all cheap,
   *provided the surviving elements keep their identity* — i.e. the new array
   is built from the old one (`slice`, `filter`, `concat`, spread) rather than
-  rebuilt from scratch. A rebuilt array shares no references, so a large
-  splice in it still degrades to element-wise updates (applied as one ranged
-  rewrite since §16, but every rewritten element becomes a new item); prefer
-  id-keyed objects for collections with heavy mid-list churn that cannot
-  preserve identity. On the receiving side, a catch-up of edits to the
+  rebuilt from scratch. A rebuilt array shares no references. A single large
+  splice in it is still found (§23), but a splice at one end combined with
+  a change at the other degrades to element-wise updates (applied as one
+  ranged rewrite since §16, but every rewritten element becomes a new item);
+  prefer id-keyed objects for collections with heavy mid-list churn that
+  cannot preserve identity. On the receiving side, a catch-up of edits to the
   elements of a large, long-lived array still pays Yjs' own O(index) event
   sort per edited element when it arrives as one transaction (§19); id-keyed
   objects avoid it.
+- **Destroy stores you discard.** A store that lives shorter than its doc
+  (one per component, route or `scope` key) must be released with
+  `getYjsStoreHandle(store).destroy()`, or the doc keeps it alive (§27).
 - **Long-lived documents:** Yjs garbage-collects tombstone *content* but not
   item metadata. If a document has accumulated years of history you no longer
   need, snapshot the state into a fresh doc (a schema-version bump via
@@ -1220,7 +1365,7 @@ run-to-run.)
 
 ## Regression coverage
 
-Eighteen structural test suites lock the fixes in without flaky wall-clock
+Structural test suites lock the fixes in without flaky wall-clock
 assertions:
 
 - `src/text-performance.spec.ts` — Y.Text run coalescing (item counts per
@@ -1383,3 +1528,17 @@ assertions:
   `src/proto-injection-inbound.spec.ts`, including primitive-valued
   "constructor"/"prototype" entries, which a walk that skipped primitive
   values before checking the key would let into store state.
+- §22 to §30 count changes, Yjs items, property reads, `toJSON` calls and
+  transactions, or check identity, and back that with fast-check properties
+  against a reference: `src/text-diff-budget.spec.ts` (§22),
+  `src/array-block-splice.spec.ts` (§23), `src/shared-json.spec.ts` (§24),
+  `src/scoped-array-append.spec.ts` (§25), `src/scoped-key-union.spec.ts`,
+  `src/sanitize-single-pass.spec.ts`, `src/linear-appliers.spec.ts` and
+  `src/mapping-allocation.spec.ts` (§26), `src/store-release.spec.ts` (§27),
+  `src/noop-flush-transaction.spec.ts`,
+  `src/inbound-event-bookkeeping.spec.ts` and
+  `src/inbound-function-key-identity.spec.ts` (§28),
+  `src/json-element-replacement-runs.spec.ts` and
+  `src/json-element-tombstones.spec.ts` (§29),
+  `src/failed-flush-baseline.spec.ts` and
+  `src/scoped-function-to-data.spec.ts` (§30).

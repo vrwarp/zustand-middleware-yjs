@@ -133,6 +133,9 @@ interface YjsStoreHandle {
   markHydrated(): void;            // mark hydrated when the doc is synced but empty
   flush(): void;                   // drain the pending outbound batch synchronously
   isObsolete(): boolean;           // true once the schema-version poison pill fired
+  destroy(): void;                 // write a pending set(), then stop syncing for good;
+                                   // call it when a store is discarded before its doc,
+                                   // which otherwise keeps the store in memory
 }
 ```
 
@@ -300,6 +303,7 @@ declare module 'zustand-middleware-yjs' {
     markHydrated(): void;
     flush(): void;
     isObsolete(): boolean;
+    destroy(): void;
   }
 
   // Default export: the middleware.
