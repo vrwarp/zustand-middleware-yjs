@@ -953,6 +953,73 @@ export const patchSharedType = (
   });
 };
 
+/** What decides whether a scoped flush patches a top-level key. */
+type ScopedKeyFilter = Pick<ScopedPatchOptions, "syncedKeys" | "backfillAbsentKeys">;
+
+/**
+ * Whether a scoped flush patches this top-level key. The one predicate behind
+ * both patchSharedTypeScoped and hasScopedChanges, so a flush skipped by the
+ * latter is always one the former would have written nothing in.
+ */
+const isOutboundKeyChanged = (
+  sharedType: yjs.Map<unknown>,
+  key: string,
+  prevRecord: Record<string, unknown>,
+  newRecord: Record<string, unknown>,
+  { syncedKeys, backfillAbsentKeys }: ScopedKeyFilter
+): boolean => {
+  if (isDangerousKey(key) || (syncedKeys !== undefined && !syncedKeys.has(key))) {
+    return false;
+  }
+
+  const prevValue = getOwnValue(prevRecord, key);
+  const nextValue = getOwnValue(newRecord, key);
+
+  if (prevValue instanceof Function || nextValue instanceof Function) {
+    return false;
+  }
+
+  const isInNewRecord = Object.hasOwn(newRecord, key);
+
+  if (!Object.is(prevValue, nextValue) || isInNewRecord !== Object.hasOwn(prevRecord, key)) {
+    return true;
+  }
+
+  // A deleted key keeps its tombstone item in `_map` (`has` is false), so
+  // only a key with no item at all was never written. State still holding
+  // a deleted key is stale (a delete in this transaction, or one the
+  // key-scoped inbound patch missed), not a default to write back.
+  return backfillAbsentKeys === true && isInNewRecord && !sharedType._map.has(key);
+};
+
+/**
+ * Whether patchSharedTypeScoped, given the same arguments, has any top-level
+ * key to patch. Reads only, so a flush can find out that it has nothing to
+ * write before it opens a Yjs transaction.
+ *
+ * @param sharedType - The top-level Y.Map the store is bound to.
+ * @param newState - The post-batch state.
+ * @param previousState - The pre-batch state (batch-start capture).
+ * @param filter - The `syncedKeys` and `backfillAbsentKeys` of the flush.
+ * @returns True when at least one key would be patched.
+ */
+export const hasScopedChanges = (
+  sharedType: yjs.Map<unknown>,
+  newState: unknown,
+  previousState: unknown,
+  filter: ScopedKeyFilter
+): boolean => {
+  const prevRecord: Record<string, unknown> = isPlainRecord(previousState) ? previousState : {};
+  const newRecord: Record<string, unknown> = isPlainRecord(newState) ? newState : {};
+  const isChanged = (key: string): boolean => {
+    return isOutboundKeyChanged(sharedType, key, prevRecord, newRecord, filter);
+  };
+
+  return Object.keys(newRecord).some(isChanged)
+    // Only a removed key is left to find: the rest were checked above.
+    || Object.keys(prevRecord).some((key) => !Object.hasOwn(newRecord, key) && isChanged(key));
+};
+
 /**
  * Per-key scoped outbound diff (the `scopedDiff` option).
  *
@@ -999,31 +1066,8 @@ export const patchSharedTypeScoped = (
   const options: ScopedKeyOptions = { atomicKeys, disableYText, yTextKeys, jsonElementKeys, unappliedInboundTargets };
 
   for (const key of unionOfKeys(prevRecord, newRecord)) {
-    if (isDangerousKey(key)) {
-      continue;
-    }
-    if (syncedKeys !== undefined && !syncedKeys.has(key)) {
-      continue;
-    }
-
-    const prevValue = getOwnValue(prevRecord, key);
-    const nextValue = getOwnValue(newRecord, key);
-
-    if (prevValue instanceof Function || nextValue instanceof Function) {
-      continue;
-    }
-
-    const hasPresenceChanged = Object.hasOwn(newRecord, key) !== Object.hasOwn(prevRecord, key);
-    // A deleted key keeps its tombstone item in `_map` (`has` is false), so
-    // only a key with no item at all was never written. State still holding
-    // a deleted key is stale (a delete in this transaction, or one the
-    // key-scoped inbound patch missed), not a default to write back.
-    const isNeverWritten = backfillAbsentKeys === true
-      && Object.hasOwn(newRecord, key)
-      && !sharedType._map.has(key);
-
     // The Object.is fast path: untouched keys are skipped entirely.
-    if (!hasPresenceChanged && !isNeverWritten && Object.is(prevValue, nextValue)) {
+    if (!isOutboundKeyChanged(sharedType, key, prevRecord, newRecord, { syncedKeys, backfillAbsentKeys })) {
       continue;
     }
 

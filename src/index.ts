@@ -11,6 +11,7 @@ import {
   computeInboundState,
   computeInboundStateForPaths,
   getEventPathWithoutIndices,
+  hasScopedChanges,
   type InboundPath,
   patchSharedType,
   patchSharedTypeScoped,
@@ -567,7 +568,9 @@ const yjsImpl: YjsImpl = <S>(
       const hasUnappliedInbound = isUpdatePending || openTransactionTargets !== undefined;
       let unappliedTargets: ReadonlyMap<unknown, ReadonlySet<string>> | undefined = unappliedInboundTargets;
 
-      if (openTransactionTargets !== undefined) {
+      if (unappliedInboundTargets === undefined) {
+        unappliedTargets = openTransactionTargets;
+      } else if (openTransactionTargets !== undefined) {
         const mergedTargets = new Map<unknown, ReadonlySet<string>>(unappliedInboundTargets);
 
         for (const [type, keys] of openTransactionTargets) {
@@ -598,16 +601,34 @@ const yjsImpl: YjsImpl = <S>(
           isBackfillDeferred = true;
         }
 
-        doc.transact((transaction) => {
-          const dataMap = ensureDataMap();
+        const shouldBackfillAbsentKeys = isReplaceHydration && isHydrated && !hasUnappliedInbound;
+        const existingDataMap = getDataMap();
 
-          patchSharedTypeScoped(dataMap, state, previousState, {
-            ...sharedOptions,
-            backfillAbsentKeys: isReplaceHydration && isHydrated && !hasUnappliedInbound,
-            unappliedInboundTargets: hasUnappliedInbound ? unappliedTargets : undefined,
-          });
-          recordOwnFlush(transaction, dataMap, state);
-        }, api);
+        // Even an empty transaction copies the doc's state vector twice (one
+        // entry per client the doc has ever seen) and runs every doc-level
+        // transaction listener, so do not open one with nothing to write.
+        // Inside a caller's transaction there is none to save, and what the
+        // flush leaves on it (recordOwnFlush) must stay. A missing scoped
+        // child is still created by the first flush.
+        if (
+          doc._transaction !== null ||
+          existingDataMap === undefined ||
+          hasScopedChanges(existingDataMap, state, previousState, {
+            syncedKeys: syncedKeySet,
+            backfillAbsentKeys: shouldBackfillAbsentKeys,
+          })
+        ) {
+          doc.transact((transaction) => {
+            const dataMap = ensureDataMap();
+
+            patchSharedTypeScoped(dataMap, state, previousState, {
+              ...sharedOptions,
+              backfillAbsentKeys: shouldBackfillAbsentKeys,
+              unappliedInboundTargets: hasUnappliedInbound ? unappliedTargets : undefined,
+            });
+            recordOwnFlush(transaction, dataMap, state);
+          }, api);
+        }
 
         // Divergence tripwire: occasionally verify the scoped flush against a
         // full diff and fail loudly on drift (mutate-in-place writes). A doc
