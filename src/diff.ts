@@ -584,8 +584,10 @@ const LOOKAHEAD_WINDOW = 10;
 /** The identity scan's budget floor, and its allowance per element of both arrays. */
 const MIN_IDENTITY_SCAN_BUDGET = 1_000;
 const IDENTITY_SCAN_BUDGET_PER_ELEMENT = 4;
-/** Elements a block shift found by deep equality must line up, unless an array ends first. */
+/** Elements a block shift found by deep equality must line up. */
 const MIN_BLOCK_SHIFT_RUN = 3;
+/** Deep-equality scans past the lookahead window that one array diff may make. */
+const MAX_DISTANT_SCANS = 2;
 
 /**
  * Length of the common suffix of a[aStart...] and b[bStart...], by the same
@@ -618,6 +620,50 @@ const isBlockShift = (a: unknown[], b: unknown[], aStart: number, bStart: number
   const required = Math.min(MIN_BLOCK_SHIFT_RUN, a.length - aStart, b.length - bStart);
 
   return getMatchingRunLength(a, b, aStart, bStart, required) === required;
+};
+
+/** Whether one of the next elements is equal at its own position: an in-place edit. */
+const isResumedInPlace = (a: unknown[], b: unknown[], index: number, bIndex: number): boolean => {
+  for (let step = 1; step <= LOOKAHEAD_WINDOW; step = step + 1) {
+    if (getMatchingRunLength(a, b, index + step, bIndex + step, 1) === 1) {
+      return true;
+    }
+  }
+
+  return false;
+};
+
+/**
+ * Finds the nearest block shift past the lookahead window by deep equality:
+ * how many elements of `a` to delete (positive) or of `b` to insert
+ * (negative), or 0 when none is found within `maxDistance`. The run must be
+ * complete: one stray match near an end would replace all but one element.
+ */
+const findDistantShift = (
+  a: unknown[],
+  b: unknown[],
+  index: number,
+  bIndex: number,
+  maxDistance: number
+): number => {
+  for (let distance = LOOKAHEAD_WINDOW + 1; distance <= maxDistance; distance = distance + 1) {
+    if (
+      index + distance < a.length &&
+      getMatchingRunLength(a, b, index + distance, bIndex, MIN_BLOCK_SHIFT_RUN) === MIN_BLOCK_SHIFT_RUN &&
+      isShiftPreferredOverReplace(a, b, index, bIndex, index + distance, bIndex, LOOKAHEAD_WINDOW)
+    ) {
+      return distance;
+    }
+    if (
+      bIndex + distance < b.length &&
+      getMatchingRunLength(a, b, index, bIndex + distance, MIN_BLOCK_SHIFT_RUN) === MIN_BLOCK_SHIFT_RUN &&
+      isShiftPreferredOverReplace(a, b, index, bIndex, index, bIndex + distance, LOOKAHEAD_WINDOW)
+    ) {
+      return -distance;
+    }
+  }
+
+  return 0;
 };
 
 const getArrayChanges = (
@@ -668,6 +714,15 @@ const getArrayChanges = (
    * elements differ, and what it does walk the main loop then skips.
    */
   let suffixLength = -1;
+
+  /*
+   * A splice at one end combined with a change at the other (a log trimmed in
+   * bursts while it is appended to) has neither a common suffix nor the
+   * length difference as its distance. Without identities only a
+   * deep-equality scan finds it, so the diff can afford this many: a rebuilt
+   * array would otherwise scan the rest at every element.
+   */
+  let distantScansLeft = MAX_DISTANT_SCANS;
 
   for (let index = 0; index < a.length; index = index + 1) {
     const value = a[index];
@@ -928,6 +983,32 @@ const getArrayChanges = (
         finalIndices = finalIndices + insertShift + 1;
         bOffset = bOffset + insertShift;
         continue;
+      }
+    }
+
+    if (!isReplacePreferred && distantScansLeft > 0) {
+      const maxDistance = Math.max(a.length - index, b.length - bIndex) - 1;
+
+      if (maxDistance > LOOKAHEAD_WINDOW && !isResumedInPlace(a, b, index, bIndex)) {
+        distantScansLeft = distantScansLeft - 1;
+
+        const shift = findDistantShift(a, b, index, bIndex, maxDistance);
+
+        if (shift !== 0) {
+          const bStart = bIndex + Math.max(-shift, 0);
+
+          for (let deleteIdx = 0; deleteIdx < shift; deleteIdx = deleteIdx + 1) {
+            changeList.push([changeType.delete, bIndex, undefined]);
+          }
+          for (let insertIdx = bIndex; insertIdx < bStart; insertIdx = insertIdx + 1) {
+            changeList.push([changeType.insert, insertIdx, b[insertIdx]]);
+          }
+          // Both sides resume past the confirmed match, as above.
+          finalIndices = bStart + 1;
+          index = index + Math.max(shift, 0);
+          bOffset = bStart - index;
+          continue;
+        }
       }
     }
 

@@ -49,9 +49,48 @@ describe("array block splices without shared identities", () => {
       "head trim with an edit near the end",
       items.slice(200).map((item) => item.id === 498 ? { ...item, "title": "edited" } : item),
       { "deletes": 200, "inserts": 0, "others": 1 }
+    ],
+    [
+      "head trim with an append",
+      [...items.slice(200), ...makeItems(3, 1_000)],
+      { "deletes": 200, "inserts": 3, "others": 0 }
+    ],
+    [
+      "head trim with an equally long append",
+      [...items.slice(50), ...makeItems(50, 1_000)],
+      { "deletes": 50, "inserts": 50, "others": 0 }
+    ],
+    [
+      "head insertion with a tail trim",
+      [...makeItems(50, 1_000), ...items.slice(0, 450)],
+      { "deletes": 50, "inserts": 50, "others": 0 }
     ]
   ])("describes a %s as that splice only", (_name, after, expected) => {
     expect(countTypes(getChanges(snapshot(items), after))).toEqual(expected);
+  });
+
+  it("does not scan a rebuilt array again at every element", () => {
+    let reads = 0;
+    const counted = (id: number): Item => Object.defineProperty(makeItem(id), "id", {
+      "enumerable": true,
+      "get": () => {
+        reads = reads + 1;
+
+        return id;
+      }
+    });
+    const readsFor = (count: number): number => {
+      const before = snapshot(makeItems(count));
+      const after = Array.from({ "length": count }, (_value, index) => counted(100_000 + index));
+
+      reads = 0;
+      getChanges(before, after);
+
+      return reads;
+    };
+
+    // Linear in the length: a quadratic scan would read 16 times as much.
+    expect(readsFor(800)).toBeLessThan(5 * readsFor(200));
   });
 
   it("still rewrites in place when only a stray element matches far away", () => {

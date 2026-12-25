@@ -1096,8 +1096,11 @@ exactly that distance, finds a splice combined with later edits. Dropping
 the first 200 of 500 records wrote 600 new items (10,168 B) and now writes
 none (11 B), and in state the 300 survivors keep their identity.
 
-Not covered: a head trim of more than 10 elements combined with an append,
-without an identity hint. It still rewrites the array.
+A splice at one end combined with a change at the other (a log trimmed in
+bursts while it is appended to) has neither of these. For it the differ scans
+past the lookahead by deep equality, at most twice per array and only when no
+nearby element is equal in place, and takes a shift that lines up three
+elements.
 
 ### 24. Snapshots of data that did not change
 
@@ -1186,12 +1189,14 @@ that could never merge with the previous one.
 **Fix:** neighbouring replacements are written as one run: marking 4,000
 records as read went from 630 to 12 ms. Rewritten primitives are inserted
 before the old ones are deleted, so their tombstones merge: 1,000 rewrites of
-one number leave 5 items (93 B) instead of 1,002 (12,923 B). The last
-element of an array keeps the old order, so that a peer's concurrent append
-stays behind it.
+one number leave 5 items (93 B) instead of 1,002 (12,923 B). The same goes
+for a changed record. The last element of an array keeps the old order, so
+that a peer's concurrent append stays behind it. Elsewhere, an element a peer
+inserts directly behind a rewritten one at the same time may end up in front
+of it.
 
-Not covered: a changed JSON record, and a primitive in an array that is not
-listed in `jsonElementKeys`, still leave one tombstone per rewrite.
+Not covered: the last element, and a primitive in an array that is not listed
+in `jsonElementKeys`, still leave one tombstone per rewrite.
 
 ### 30. Correctness fixes found on the way
 
@@ -1200,6 +1205,8 @@ listed in `jsonElementKeys`, still leave one tombstone per rewrite.
 - A scoped flush skipped a key that turned from a function into data.
 - `flush()` could write over a doc that already held a newer schema, when it
   ran before the store's own listener had seen the version.
+- A subscriber that threw on the first inbound batch left `whenHydrated()`
+  pending, although the store held the doc's data.
 
 ## Downstream-shaped aging scenario (one hot top-level key)
 
@@ -1351,10 +1358,10 @@ run-to-run.)
   block splices (head/mid removals and insertions of any size) are all cheap,
   *provided the surviving elements keep their identity* — i.e. the new array
   is built from the old one (`slice`, `filter`, `concat`, spread) rather than
-  rebuilt from scratch. A rebuilt array shares no references. A single large
-  splice in it is still found (§23), but a splice at one end combined with
-  a change at the other degrades to element-wise updates (applied as one
-  ranged rewrite since §16, but every rewritten element becomes a new item);
+  rebuilt from scratch. A rebuilt array shares no references. One or two large
+  splices in it are still found (§23), but more of them degrade to
+  element-wise updates (applied as one ranged rewrite since §16, but every
+  rewritten element becomes a new item);
   prefer id-keyed objects for collections with heavy mid-list churn that
   cannot preserve identity. On the receiving side, a catch-up of edits to the
   elements of a large, long-lived array still pays Yjs' own O(index) event
@@ -1546,5 +1553,6 @@ assertions:
   `src/inbound-function-key-identity.spec.ts` (§28),
   `src/json-element-replacement-runs.spec.ts` and
   `src/json-element-tombstones.spec.ts` (§29),
-  `src/failed-flush-baseline.spec.ts` and
-  `src/scoped-function-to-data.spec.ts` (§30).
+  `src/failed-flush-baseline.spec.ts`,
+  `src/scoped-function-to-data.spec.ts` and
+  `src/hydration-subscriber-throw.spec.ts` (§30).
