@@ -116,7 +116,7 @@ describe("inbound event bookkeeping", () => {
 
         for (const key of ["a", "b", "1"]) {
           root.set(key, new yjs.Map<unknown>([
-            ["list", yjs.Array.from<unknown>([new yjs.Map()])], ["nested", new yjs.Map()],
+            ["list", yjs.Array.from([new yjs.Map<unknown>()])], ["nested", new yjs.Map()],
           ]));
         }
 

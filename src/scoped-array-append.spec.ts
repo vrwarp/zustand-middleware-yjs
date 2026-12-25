@@ -188,7 +188,7 @@ describe("scoped array flushes through a store", () => {
         fc.array(fc.array(op, { "minLength": 1, "maxLength": 3, }), { "maxLength": 8, }),
         async (size, batches) => {
           const makeStore = (doc: Y.Doc, scopedDiff: boolean) => createStore<ListState>()(
-            yjs(doc, "s", () => ({ "list": [], }), { ...OPTIONS, scopedDiff, })
+            yjs<ListState>(doc, "s", () => ({ "list": [], }), { ...OPTIONS, scopedDiff, })
           );
           const scopedDoc = new Y.Doc();
           const legacyDoc = new Y.Doc();
@@ -226,7 +226,7 @@ describe("scoped array flushes through a store", () => {
     const doc = new Y.Doc();
     const remote = new Y.Doc();
     const store = createStore<ListState>()(
-      yjs(doc, "s", () => ({ "list": [], }), { ...OPTIONS, "scopedDiff": true, })
+      yjs<ListState>(doc, "s", () => ({ "list": [], }), { ...OPTIONS, "scopedDiff": true, })
     );
 
     store.setState({ "list": items(10), });

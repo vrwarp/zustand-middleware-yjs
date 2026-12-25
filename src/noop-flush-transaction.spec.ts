@@ -21,7 +21,7 @@ const SYNCED = ["count", "items"];
 
 const setup = (options: Partial<YjsOptions> = {}, doc = new Y.Doc()) => {
   const store = createStore<State>()(
-    yjs(
+    yjs<State>(
       doc,
       "store",
       () => ({ "count": 0, "items": {}, "local": 0, "act": () => undefined }),
