@@ -870,7 +870,10 @@ const yjsImpl: YjsImpl = <S>(
         // Detach even when the flush throws (a value Yjs cannot store), or
         // the store the caller is discarding would leak after all.
         try {
-          if (isOutboundPending) {
+          // A newer schema can be in the doc before this store's listener has
+          // seen it (destroy() from another store's onObsolete): never write
+          // over it.
+          if (isOutboundPending && getNewerSchemaVersion() === undefined) {
             flushOutbound();
           }
         } finally {

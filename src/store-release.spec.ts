@@ -183,6 +183,33 @@ describe("poison pill", () => {
     expect(current.getState().count).toBe(1);
   });
 
+  it("is not overwritten by a destroy() that runs before the listener", async () => {
+    const doc = new Y.Doc();
+    const victims: (() => void)[] = [];
+
+    create(doc, {
+      schemaVersion: 1,
+      onObsolete: () => {
+        for (const destroy of victims) {
+          destroy();
+        }
+      },
+    });
+
+    const second = create(doc, { schemaVersion: 1 });
+
+    victims.push(getYjsStoreHandle(second).destroy);
+    second.setState({ count: 9 });
+    doc.transact(() => {
+      doc.getMap("s").set("__schemaVersion", 2);
+      doc.getMap("s").set("count", 1);
+    });
+    await drain();
+
+    expect(doc.getMap("s").get("count")).toBe(1);
+    expect(listenerCount(doc)).toBe(0);
+  });
+
   it("never listens when the doc is newer at creation", () => {
     const doc = new Y.Doc();
 
