@@ -144,11 +144,24 @@ const readMapJson = (
   let mismatchedRead: unknown;
 
   for (const key of referenceKeys) {
-    const value = isDangerousKey(key) ? undefined : ymap.get(key);
+    const item = ymap._map.get(key);
+
+    if (item === undefined || item.deleted || isDangerousKey(key)) {
+      break;
+    }
+
+    // Y.Map#get, minus the array it allocates per nested shared type.
+    const { content } = item;
+    const value: unknown = content instanceof yjs.ContentType
+      ? content.type
+      : content.getContent()[item.length - 1];
     const other = reference[key];
 
-    mismatchedRead = value === undefined ? undefined : readValueJson(value, other, rules, key, isInListedArray);
-    if (!Object.is(mismatchedRead, other) || (value === undefined && (isDangerousKey(key) || !ymap.has(key)))) {
+    // Most fields are primitives: compare those without a call.
+    mismatchedRead = typeof value === "object" && value !== null
+      ? readValueJson(value, other, rules, key, isInListedArray)
+      : value;
+    if (!Object.is(mismatchedRead, other)) {
       break;
     }
     matchedCount = matchedCount + 1;
