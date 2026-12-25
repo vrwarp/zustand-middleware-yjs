@@ -41,7 +41,8 @@ const isSamePlainJson = (json: unknown, reference: unknown): boolean => {
       json.every((item, index) => isSamePlainJson(item, reference[index]));
   }
   if (!isBareRecord(json)) {
-    return Object.is(json, reference) && typeof json !== "object";
+    // null is the one primitive typeof calls an object; other objects never match here.
+    return Object.is(json, reference) && (json === null || typeof json !== "object");
   }
   if (!isBareRecord(reference)) {
     return false;

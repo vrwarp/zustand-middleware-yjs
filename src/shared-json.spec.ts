@@ -55,6 +55,17 @@ describe("reading a shared type next to the state that mirrors it", () => {
     expect(read.list[0]).toBe(state.list[0]);
   });
 
+  it("reuses plain JSON stored in the doc when it holds nulls", () => {
+    const map = new yjs.Doc().getMap<unknown>("root");
+
+    map.set("list", [{ "a": null, "b": [null] }]);
+
+    const state = { "list": [{ "a": null, "b": [null] }] };
+
+    expect(readSharedJson(map, state)).toBe(state);
+    expect(readInboundJson(map, state, { "jsonElementKeys": ["list"] })).toBe(state);
+  });
+
   it("does not reuse records with functions, class instances or dangerous keys", () => {
     const map = toDocMap({ "withFunction": { "a": 1 }, "instance": { "a": 1 }, "dangerous": { "a": 1 } });
     /** A state value that is no plain record. */
