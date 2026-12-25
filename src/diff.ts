@@ -574,6 +574,41 @@ const LOOKAHEAD_WINDOW = 10;
 /** The identity scan's budget floor, and its allowance per element of both arrays. */
 const MIN_IDENTITY_SCAN_BUDGET = 1_000;
 const IDENTITY_SCAN_BUDGET_PER_ELEMENT = 4;
+/** Elements a block shift found by deep equality must line up, unless an array ends first. */
+const MIN_BLOCK_SHIFT_RUN = 3;
+
+/**
+ * Length of the common suffix of a[aStart...] and b[bStart...], by the same
+ * equality as the array lookahead.
+ */
+const getMatchingSuffixLength = (
+  a: unknown[],
+  b: unknown[],
+  aStart: number,
+  bStart: number
+): number => {
+  const limit = Math.min(a.length - aStart, b.length - bStart);
+  let length = 0;
+
+  while (
+    length < limit &&
+    getMatchingRunLength(a, b, a.length - 1 - length, b.length - 1 - length, 1) === 1
+  ) {
+    length = length + 1;
+  }
+
+  return length;
+};
+
+/**
+ * Whether resuming at a[aStart] ~ b[bStart] lines up a run rather than one
+ * stray equal element, as a shuffled or rebuilt array would offer.
+ */
+const isBlockShift = (a: unknown[], b: unknown[], aStart: number, bStart: number): boolean => {
+  const required = Math.min(MIN_BLOCK_SHIFT_RUN, a.length - aStart, b.length - bStart);
+
+  return getMatchingRunLength(a, b, aStart, bStart, required) === required;
+};
 
 const getArrayChanges = (
   a: unknown[],
@@ -612,9 +647,29 @@ const getArrayChanges = (
     IDENTITY_SCAN_BUDGET_PER_ELEMENT * (a.length + b.length)
   );
 
+  /*
+   * Without shared identities (`a` is a fresh toJSON() snapshot and there is
+   * no hint: every default-mode flush, nested array and inbound patch) a
+   * block splice is found from the other end: once everything left on the
+   * shorter side is common suffix, the length difference IS the splice. No
+   * smaller change list exists, so it is taken before the lookahead can
+   * settle for a duplicate. Measured once, at the first mismatch where the
+   * remaining lengths differ (-1: not yet): one comparison when the last
+   * elements differ, and what it does walk the main loop then skips.
+   */
+  let suffixLength = -1;
+
   for (let index = 0; index < a.length; index = index + 1) {
     const value = a[index];
     const bIndex = index + bOffset;
+    // Positive: `a` has that many elements too many. Negative: too few.
+    const surplus = (a.length - index) - (b.length - bIndex);
+
+    if (surplus === 0 && a.length - index <= suffixLength) {
+      // Aligned, and the rest was compared already.
+      finalIndices = b.length;
+      break;
+    }
 
     if (bIndex >= b.length) {
       /*
@@ -637,6 +692,8 @@ const getArrayChanges = (
     // Set when the nearest shift loses to an in-place replacement (see
     // isShiftPreferredOverReplace); the replacement below then runs directly.
     let isReplacePreferred = false;
+    // Set when only the common suffix is left on the shorter side.
+    let isSplice = false;
 
     for (let k = 0; k <= LOOKAHEAD_WINDOW; k = k + 1) {
       if (bIndex + k < b.length) {
@@ -665,6 +722,16 @@ const getArrayChanges = (
             finalIndices = finalIndices + 1;
           }
           isMatchFound = true;
+          break;
+        }
+      }
+
+      if (k === 0 && surplus !== 0) {
+        if (suffixLength === -1) {
+          suffixLength = getMatchingSuffixLength(a, b, index, bIndex);
+        }
+        if (Math.min(a.length - index, b.length - bIndex) <= suffixLength) {
+          isSplice = true;
           break;
         }
       }
@@ -698,6 +765,46 @@ const getArrayChanges = (
 
     if (isMatchFound) {
       continue;
+    }
+
+    if (isSplice) {
+      // One fixed index for the deletes, as in the trailing-block branch.
+      for (let rest = 0; rest < surplus; rest = rest + 1) {
+        changeList.push([changeType.delete, bIndex, undefined]);
+      }
+      for (let rest = bIndex; rest < bIndex - surplus; rest = rest + 1) {
+        changeList.push([changeType.insert, rest, b[rest]]);
+      }
+      finalIndices = b.length;
+      break;
+    }
+
+    /*
+     * A splice combined with in-place edits further on (one near the end
+     * defeats the suffix check above) still resumes at the distance the
+     * remaining lengths differ by, so that one distance is worth a
+     * deep-equality probe. The scan below covers it only by identity.
+     */
+    if (!isReplacePreferred && Math.abs(surplus) > LOOKAHEAD_WINDOW) {
+      const aStart = index + Math.max(surplus, 0);
+      const bStart = bIndex + Math.max(-surplus, 0);
+
+      if (
+        isBlockShift(a, b, aStart, bStart) &&
+        isShiftPreferredOverReplace(a, b, index, bIndex, aStart, bStart, LOOKAHEAD_WINDOW)
+      ) {
+        for (let deleteIdx = 0; deleteIdx < surplus; deleteIdx = deleteIdx + 1) {
+          changeList.push([changeType.delete, bIndex, undefined]);
+        }
+        for (let insertIdx = bIndex; insertIdx < bStart; insertIdx = insertIdx + 1) {
+          changeList.push([changeType.insert, insertIdx, b[insertIdx]]);
+        }
+        // Both sides resume at aStart ~ bStart, past the confirmed match.
+        finalIndices = bStart + 1;
+        bOffset = bStart - aStart;
+        index = aStart;
+        continue;
+      }
     }
 
     // Extended identity scan (see identityScanBudget above): look past the
@@ -833,10 +940,10 @@ const getArrayChanges = (
   }
 
   if (finalIndices < b.length) {
-    const trailingValues = b.slice(a.length + bOffset);
+    const trailingStart = a.length + bOffset;
 
-    for (const [i, trailingValue] of trailingValues.entries()) {
-      changeList.push([changeType.insert, finalIndices + i, trailingValue]);
+    for (let i = trailingStart; i < b.length; i = i + 1) {
+      changeList.push([changeType.insert, finalIndices + i - trailingStart, b[i]]);
     }
   }
 
