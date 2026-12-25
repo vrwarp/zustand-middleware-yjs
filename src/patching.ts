@@ -452,6 +452,48 @@ const coalesceArrayElementRuns = (
 const coalesceArrayChanges = (changes: Change[], elementState: unknown, disableYText: boolean): Change[] =>
   { return coalesceArrayElementRuns(coalesceRunChanges(changes, false), elementState, disableYText) };
 
+/** Y.Array elements waiting to be replaced: `values` goes to `start` onward. */
+interface ElementReplacements {
+  start: number;
+  values: unknown[];
+}
+
+/** Writes the open replacement run: one ranged delete plus one insert. */
+const flushReplacements = (yarray: yjs.Array<unknown>, run: ElementReplacements): void => {
+  const { start, values } = run;
+
+  if (values.length === 0) {
+    return;
+  }
+
+  run.values = [];
+  yarray.delete(start, values.length);
+  yarray.insert(start, values);
+};
+
+/**
+ * Replaces one pending element. Whether a pending element is rewritten at all
+ * depends on what the doc holds, so these runs cannot be built up front like
+ * those of coalesceArrayElementRuns; they are collected while the list is
+ * applied. One delete + insert per element is quadratic in Yjs for the same
+ * reason as there. Deferring is safe because a replacement never changes the
+ * array's length: every index, and the previousState shift, stays valid, and
+ * no later change of the list reads an element that is still waiting.
+ */
+const replaceElement = (
+  yarray: yjs.Array<unknown>,
+  run: ElementReplacements,
+  index: number,
+  value: unknown
+): void => {
+  if (index !== run.start + run.values.length) {
+    flushReplacements(yarray, run);
+    run.start = index;
+  }
+
+  run.values.push(value);
+};
+
 const deleteRunLength = (value: unknown): number =>
    typeof value === "number" ? value : 1 ;
 
@@ -526,7 +568,14 @@ const applyChangesToSharedType = (
   // the batch-start positions previousState is indexed by (see pending).
   const initialArrayLength = sharedType instanceof yjs.Array ? sharedType.length : 0;
 
+  // Pending Y.Array elements to replace, open until any other change applies.
+  const replacements: ElementReplacements = { "start": 0, "values": [] };
+
   for (const [type, property, value] of effectiveChanges) {
+    if (type !== changeType.pending && sharedType instanceof yjs.Array) {
+      flushReplacements(sharedType, replacements);
+    }
+
     switch (type) {
       case changeType.insert:
       case changeType.update: {
@@ -784,32 +833,31 @@ const applyChangesToSharedType = (
             const stored = existing instanceof yjs.AbstractType ? existing.toJSON() : existing;
 
             if (!isDeepEqualForDiff(stored, element)) {
-              sharedType.delete(index);
-              sharedType.insert(index, [element]);
+              replaceElement(sharedType, replacements, index, element);
             }
           } else if (isTextMappingMismatch) {
-            sharedType.delete(index);
-
             const isWantsYText = !options.disableYText;
 
-            if (isWantsYText) {
-              sharedType.insert(index, [stringToYText(newValue as string)]);
-            } else {
-              sharedType.insert(index, [newValue]);
-            }
+            replaceElement(
+              sharedType,
+              replacements,
+              index,
+              isWantsYText ? stringToYText(newValue as string) : newValue
+            );
           } else {
             if (typeof newValue === "string" && !(existing instanceof yjs.Text)) {
               // Plain string diff - update directly by replacing the element
-              sharedType.delete(index);
-              sharedType.insert(index, [newValue]);
+              replaceElement(sharedType, replacements, index, newValue);
             } else if (existing instanceof yjs.AbstractType) {
               /*
                * `index` is post-application: the earlier changes of this list
                * have shifted the aligned element (the one the nested list was
                * diffed from) to exactly this position. Never reorder or
                * regroup the list's changes: that would break it, along with
-               * the previousState shift above.
+               * the previousState shift above. Replacements still waiting
+               * are written first, to keep the list's order.
                */
+              flushReplacements(sharedType, replacements);
               patchPendingChild(
                 existing as yjs.Map<unknown> | yjs.Array<unknown> | yjs.Text,
                 newValue,
@@ -818,10 +866,9 @@ const applyChangesToSharedType = (
               );
             } else {
               // Plain JSON object/array element (ContentAny): replace it with the mapped value.
-              sharedType.delete(index);
-              sharedType.insert(index, [Array.isArray(newValue)
+              replaceElement(sharedType, replacements, index, Array.isArray(newValue)
                 ? arrayToYArray(newValue, options)
-                : objectToYMap(newValue as Record<string, unknown>, options)]);
+                : objectToYMap(newValue as Record<string, unknown>, options));
             }
           }
         }
@@ -833,6 +880,10 @@ const applyChangesToSharedType = (
         break;
       }
     }
+  }
+
+  if (sharedType instanceof yjs.Array) {
+    flushReplacements(sharedType, replacements);
   }
 };
 
