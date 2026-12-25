@@ -1784,6 +1784,72 @@ const applyChanges = (
 };
 
 /**
+ * Drops the changes of an inbound list that the state appliers would ignore.
+ *
+ * The record applier skips a change to a key that holds a function in
+ * state (actions are never replicated) and one to a dangerous key. Nothing
+ * writes such a key back to the doc, so the diff names it again on every
+ * inbound batch, and applying a list that only holds skipped changes still
+ * copied the record and every record above it: one doc key named like an
+ * action gave the store a new state object, and notified every subscriber,
+ * on each foreign transaction. Dropping those changes first, along with the
+ * pending changes they leave empty, keeps the unchanged records' identity.
+ *
+ * When no change is dropped, `changes` itself comes back, uncopied.
+ */
+const withoutIgnoredChanges = (state: unknown, changes: Change[]): Change[] => {
+  const isArray = Array.isArray(state);
+
+  // Array indices are sequential: after an insert or a delete they no longer
+  // name elements of `state`. The array is rebuilt for that change anyway.
+  if (isArray && changes.some(([type]) => type !== changeType.pending && type !== changeType.update)) {
+    return changes;
+  }
+
+  let kept: Change[] | undefined;
+  let position = 0;
+
+  for (const change of changes) {
+    const [type, property, value] = change;
+    let next: Change | undefined = change;
+    let child: unknown;
+
+    if (isArray) {
+      child = state[property as number];
+    } else if (isPlainRecord(state)) {
+      child = state[property as string];
+
+      // The own-property check comes last: it is only needed to tell an
+      // action from an inherited member (an inserted "toString" key).
+      if (
+        (typeof child === "function" && Object.hasOwn(state, property as string)) ||
+        isDangerousKey(property as string)
+      ) {
+        next = undefined;
+      }
+    }
+
+    if (next !== undefined && type === changeType.pending) {
+      const childChanges = withoutIgnoredChanges(child, value as Change[]);
+
+      if (childChanges !== value) {
+        next = childChanges.length === 0 ? undefined : [type, property, childChanges];
+      }
+    }
+
+    if (next !== change) {
+      kept = kept ?? changes.slice(0, position);
+    }
+    if (kept !== undefined && next !== undefined) {
+      kept.push(next);
+    }
+    position = position + 1;
+  }
+
+  return kept ?? changes;
+};
+
+/**
  * Options for patchState.
  */
 export interface PatchStateOptions {
@@ -1832,6 +1898,8 @@ export const patchState = <T>(
       return !(type === changeType.delete && suppressTopLevelDeleteKeys.has(property as string));
     });
   }
+
+  changes = withoutIgnoredChanges(oldState, changes);
 
   if (changes.length === 0) {
     return oldState;
