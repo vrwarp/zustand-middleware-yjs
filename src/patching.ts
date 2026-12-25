@@ -1171,6 +1171,7 @@ const scopedPatchKey = (
      * match the legacy pending path for this array exactly.
      */
     const previousElements = toYArrayElements(prevValue);
+    const nextElements = toYArrayElements(nextValue);
 
     /*
      * While an inbound batch is unapplied, the doc array may hold remote
@@ -1180,9 +1181,22 @@ const scopedPatchKey = (
      */
     const isDiffedFromPreviousState = unappliedInboundTargets !== undefined &&
       isArrayStructureUnchanged(existing, previousElements.length, unappliedInboundTargets);
-    const changes = isDiffedFromPreviousState
-      ? getChanges(previousElements, nextValue, { "nestedStrings": "defer", "previousA": prevValue })
-      : getChanges(existing.toJSON() as unknown[], nextValue, { "nestedStrings": "defer", "previousA": prevValue });
+    /*
+     * Positions line up with previousState: elements both states share by
+     * identity need no work, exactly like an identity-equal record branch,
+     * so only the window between them is read from the doc and diffed. An
+     * array the doc holds at another length, or that an unapplied inbound
+     * batch may have restructured, is still diffed whole.
+     */
+    const isAligned = isDiffedFromPreviousState ||
+      (unappliedInboundTargets === undefined && existing.length === previousElements.length);
+    const changes = isAligned
+      ? getAlignedArrayChanges(existing, previousElements, nextElements, isDiffedFromPreviousState)
+      : getChanges(existing.toJSON() as unknown[], nextElements, { "nestedStrings": "defer", "previousA": previousElements });
+
+    if (changes.length === 0) {
+      return;
+    }
 
     applyChangesToSharedType(
       existing,
@@ -1264,6 +1278,98 @@ const scopedPatchKey = (
     // serializing and diffing the subtree twice.
     { ...mappingOptions, "isDiffedFromDoc": true, "previousState": prevRecord, "sharedTypeJson": a }
   );
+};
+
+/**
+ * Diffs a Y.Array whose positions match `previousElements` toward
+ * `nextElements`, reading from the doc only the elements between the leading
+ * and the trailing ones both states share by identity.
+ *
+ * Why: serializing the whole array to append one entry made every write to a
+ * long log O(array) in garbage and deep comparisons. An element both states
+ * share costs one pointer comparison instead.
+ *
+ * The shared tail still takes part in the diff, as the previous state's own
+ * elements: the differ's lookahead then sees the array it always saw and
+ * emits the same list a full doc-vs-new diff would.
+ *
+ * @param yarray - The Y.Array to diff.
+ * @param previousElements - The batch-start state, in stored form.
+ * @param nextElements - The new state, in stored form.
+ * @param isDiffedFromPreviousState - Diff from the previous state alone, not
+ * the doc (which may hold remote edits state has not seen).
+ * @returns The change list, in the coordinates of the whole array.
+ */
+const getAlignedArrayChanges = (
+  yarray: yjs.Array<unknown>,
+  previousElements: unknown[],
+  nextElements: unknown[],
+  isDiffedFromPreviousState: boolean
+): Change[] => {
+  const sharedLength = Math.min(previousElements.length, nextElements.length);
+  let prefix = 0;
+
+  while (prefix < sharedLength && Object.is(previousElements[prefix], nextElements[prefix])) {
+    prefix = prefix + 1;
+  }
+
+  // Limited to what the prefix left over: in [x, x, x] -> [x, x] an element
+  // must not count towards both ends.
+  let previousEnd = previousElements.length;
+  let nextEnd = nextElements.length;
+
+  while (
+    previousEnd > prefix &&
+    nextEnd > prefix &&
+    Object.is(previousElements[previousEnd - 1], nextElements[nextEnd - 1])
+  ) {
+    previousEnd = previousEnd - 1;
+    nextEnd = nextEnd - 1;
+  }
+
+  if (previousEnd === prefix && nextEnd === prefix) {
+    return [];
+  }
+
+  const previousWindow = previousElements.slice(prefix);
+  // How many elements of the window come from the doc. A pure insert or a
+  // pure removal does not depend on the doc's content.
+  const docCount = isDiffedFromPreviousState || nextEnd === prefix ? 0 : previousEnd - prefix;
+  let currentWindow = previousWindow;
+
+  if (docCount > 0) {
+    currentWindow = [...previousWindow];
+
+    for (const [offset, element] of yarray.slice(prefix, previousEnd).entries()) {
+      currentWindow[offset] = element instanceof yjs.AbstractType ? element.toJSON() as unknown : element;
+    }
+  }
+
+  const changes = getChanges(
+    currentWindow,
+    nextElements.slice(prefix),
+    { "nestedStrings": "defer", "previousA": previousWindow }
+  );
+  // Inserts minus deletes so far: maps a pending index back to the window
+  // position its element was diffed from (the differ emits left to right).
+  let shift = 0;
+
+  return changes.map(([type, property, value]): Change => {
+    const index = property as number;
+
+    if (type === changeType.insert) {
+      shift = shift + 1;
+    } else if (type === changeType.delete) {
+      shift = shift - 1;
+    } else if (type === changeType.pending && index - shift >= docCount && Array.isArray(value)) {
+      // Diffed from a state element, not from the doc's JSON: drop the
+      // nested list so that the applier re-diffs the child itself.
+      return [type, index + prefix, undefined];
+    }
+
+    // The applier addresses the whole array: undo the window's offset.
+    return [type, index + prefix, value];
+  });
 };
 
 /**
