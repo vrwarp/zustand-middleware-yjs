@@ -156,7 +156,10 @@ const diffTextInternal = (
     const base = pointCount * 3;
 
     if (base === points.length) {
-      const grown = new Int32Array(points.length * 2);
+      // Sized from what is used, not from the last size: a growth check that
+      // fires on every step (mutation testing makes two such) then fails at
+      // once instead of doubling until the machine is out of memory.
+      const grown = new Int32Array(base * 2);
 
       grown.set(points);
       points = grown;
